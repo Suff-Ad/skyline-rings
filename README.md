@@ -53,7 +53,7 @@ python3 -m http.server 8901 --directory game
 ```
 
 Staged screenshot scenes live at `?shot=cover`, `?shot=cockpit`,
-`?shot=lowpass` and `?shot=title` (append `&seed=11` for the
+`?shot=landing` and `?shot=canyon` (append `&seed=11` for the
 canonical course). Everything is deterministic: the same seed
 always lays out the same rings, traffic and weather.
 

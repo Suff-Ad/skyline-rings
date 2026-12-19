@@ -1,15 +1,17 @@
 // Staged scenes for the entry screenshots.
 //
-// A URL like ?shot=cover|cockpit|lowpass|title builds a genuine
+// A URL like ?shot=cover|cockpit|landing|canyon builds a genuine
 // flight state — identical course layout and physics values to
 // real play — then freezes it for the camera. The aliases
-// start/play/end map to title/cockpit/lowpass. Each scene catches
-// the game at a telling moment: banked onto a ring with the combo
-// warm, the next gate filling the windscreen, a PAPI-lit final
-// approach, and the golden-hour title backdrop.
+// play/end/start map to cockpit/landing/canyon. Each scene catches
+// the game at a telling moment: banked hard into a ring that fills
+// the frame, the next gate looming through the windscreen, the
+// touchdown flare over the big 36 with tyre smoke just blooming,
+// and a golden-hour canyon run at a small ring between the hills.
 
 import { MISSIONS, WORLD } from './config.js';
 import { createFlight } from './flight.js';
+import { spawnRingBurst, spawnTouchdownSmoke } from './effects.js';
 
 /** Lay the vapour trail out behind the aircraft along its heading. */
 function seedTrail(sim, span = 2.4) {
@@ -34,77 +36,98 @@ function markFlown(sim, count, score) {
   sim.score = score;
 }
 
+/** Age freshly spawned particles so a frozen burst reads mid-bloom. */
+function ageParticles(sim, seconds) {
+  for (const p of sim.fx.particles) {
+    p.age = seconds;
+    p.x += p.vx * seconds;
+    p.z += p.vz * seconds;
+    p.alt += p.valt * seconds;
+  }
+  for (const w of sim.fx.waves) w.age = seconds;
+}
+
 /**
  * Assemble the requested scene; resolves to { state, view, screen }
  * for the main loop to draw once and hold. Unknown names fall back
  * to the cover scene.
  */
 export function stageShot(scene, seed) {
-  if (scene === 'title' || scene === 'start') {
-    // Mission 3's golden-hour sky behind the mission cards, banked
-    // toward the third ring with the sun low in the east-north-east.
+  if (scene === 'canyon' || scene === 'start') {
+    // Canyon Rush at golden hour: rolled onto the second small
+    // ring, low between the rim hills, turbines ahead-left and
+    // the low sun burning through the haze.
     const sim = createFlight(MISSIONS[2], seed);
-    sim.heading = -.07; sim.x = 21; sim.z = 1921;
-    sim.alt = 1e2; sim.roll = -.44; sim.pitch = .03;
-    sim.speed = 124; sim.throttle = .7; sim.fuel = 81;
-    sim.time = 42;
-    markFlown(sim, 2, 320);
-    sim.combo = 1; sim.bestCombo = 1;
+    const gate = sim.rings[3];
+    sim.x = gate.x - 6; sim.z = gate.z - 62; sim.alt = gate.alt - 5;
+    sim.heading = Math.atan2(gate.x - sim.x, gate.z - sim.z);
+    sim.roll = .52; sim.pitch = -.05; sim.speed = 141;
+    sim.throttle = .85; sim.fuel = 74; sim.time = 71;
+    markFlown(sim, 3, 518);
+    sim.combo = 2; sim.bestCombo = 2;
+    sim.scoreParts = { base: 300, centre: 158, combo: 60, landing: 0, time: 0 };
+    sim.lastRing = { points: 179, centred: .88, combo: 2, at: sim.time - .42 };
+    spawnRingBurst(sim.fx, sim.rings[2], .88);
+    ageParticles(sim, .2);
+    sim.fx.flash = .3;
     seedTrail(sim);
-    return { state: sim, view: 'chase', screen: 'title' };
+    return { state: sim, view: 'chase', screen: 'play' };
   }
 
   const firstMission = MISSIONS[0];
   const sim = createFlight(firstMission, seed);
 
   if (scene === 'cockpit' || scene === 'play') {
-    // From the seat, just before the fifth ring fills the glass.
-    // Combo at three, the last pass still glowing on the panel.
+    // From the seat, the fifth ring close enough to fill the
+    // glass, combo at four and the last pass still glowing.
     const gate = sim.rings[4];
-    sim.x = gate.x - 8; sim.z = gate.z - 88; sim.alt = gate.alt - 3;
+    sim.x = gate.x - 6; sim.z = gate.z - 92; sim.alt = gate.alt - 1;
     sim.heading = Math.atan2(gate.x - sim.x, gate.z - sim.z);
-    sim.roll = .24; sim.pitch = .02; sim.speed = 131;
-    sim.throttle = .78; sim.fuel = 58; sim.time = 97;
-    markFlown(sim, 4, 682);
-    sim.combo = 3; sim.bestCombo = 3;
-    sim.scoreParts = { base: 400, centre: 190, combo: 92, landing: 0, time: 0 };
-    sim.lastRing = { points: 178, centred: .7, combo: 3, at: sim.time - .55 };
-    sim.fx.flash = .25;
+    sim.roll = .2; sim.pitch = .02; sim.speed = 134;
+    sim.throttle = .8; sim.fuel = 55; sim.time = 98;
+    markFlown(sim, 4, 701);
+    sim.combo = 4; sim.bestCombo = 4;
+    sim.scoreParts = { base: 400, centre: 201, combo: 100, landing: 0, time: 0 };
+    sim.lastRing = { points: 184, centred: .81, combo: 4, at: sim.time - .4 };
+    sim.fx.flash = .3;
     seedTrail(sim);
     return { state: sim, view: 'cockpit', screen: 'play' };
   }
 
-  if (scene === 'lowpass' || scene === 'end') {
-    // Riding the PAPI slope to landing: two red, two white,
-    // checklist green, hangar and windsock beside the strip.
+  if (scene === 'landing' || scene === 'end') {
+    // The touchdown flare on runway 36: nose up over the big
+    // numerals, PAPI two white two red, checklist green and the
+    // first tyre smoke blooming behind the wheels.
     for (const gate of sim.rings) gate.passed = true;
     sim.ringIndex = sim.rings.length;
-    sim.score = 1386;
-    sim.scoreParts = { base: 800, centre: 392, combo: 194, landing: 0, time: 0 };
-    sim.bestCombo = 4;
-    sim.x = WORLD.runway.x + 8; sim.z = WORLD.runway.z - 170;
-    sim.alt = 12.5; sim.heading = -.03; sim.roll = .05;
-    sim.pitch = -.06; sim.speed = 82; sim.throttle = .32;
-    sim.fuel = 21; sim.time = 141; sim.climbRate = -2.3;
-    seedTrail(sim);
+    sim.score = 1412;
+    sim.scoreParts = { base: 800, centre: 408, combo: 204, landing: 0, time: 0 };
+    sim.bestCombo = 5;
+    sim.x = WORLD.runway.x - 9; sim.z = WORLD.runway.z + 46;
+    sim.alt = 4; sim.heading = .05; sim.roll = .03;
+    sim.pitch = .06; sim.speed = 76; sim.throttle = .16;
+    sim.fuel = 19; sim.time = 146; sim.climbRate = -1.4;
+    spawnTouchdownSmoke(sim.fx, sim, false);
+    ageParticles(sim, .45);
+    sim.fx.shake = .05;
+    seedTrail(sim, 1.1);
     return { state: sim, view: 'chase', screen: 'play' };
   }
 
-  // Cover shot: rolled hard onto the third ring at speed, vapour
-  // streaming off the tips, combo warm, traffic crossing the valley
-  // and the sun parked in the top corner of the frame.
+  // Cover shot: banked hard, forty metres short of the third ring
+  // with the gate filling the frame, vapour streaming off the
+  // tips, combo popup fresh and the sun parked in the top corner.
   const gate = sim.rings[2];
-  sim.heading = .32;
-  sim.x = gate.x - Math.sin(sim.heading) * 190;
-  sim.z = gate.z - Math.cos(sim.heading) * 190;
-  sim.alt = gate.alt + 6; sim.roll = -.8; sim.pitch = -.05;
-  sim.speed = 147; sim.throttle = .88; sim.fuel = 74;
+  sim.x = gate.x - 9; sim.z = gate.z - 50; sim.alt = gate.alt + 1;
+  sim.heading = Math.atan2(gate.x - sim.x, gate.z - sim.z);
+  sim.roll = -.72; sim.pitch = -.1;
+  sim.speed = 149; sim.throttle = .9; sim.fuel = 71;
   sim.time = 57.7;
-  markFlown(sim, 2, 339);
-  sim.combo = 2; sim.bestCombo = 2;
-  sim.scoreParts = { base: 200, centre: 103, combo: 36, landing: 0, time: 0 };
-  sim.lastRing = { points: 179, centred: .92, combo: 2, at: sim.time - .5 };
-  sim.fx.flash = .3;
+  markFlown(sim, 2, 356);
+  sim.combo = 3; sim.bestCombo = 3;
+  sim.scoreParts = { base: 200, centre: 112, combo: 44, landing: 0, time: 0 };
+  sim.lastRing = { points: 182, centred: .94, combo: 3, at: sim.time - .38 };
+  sim.fx.flash = .34;
   seedTrail(sim);
   return { state: sim, view: 'chase', screen: 'play' };
 }

@@ -55,11 +55,11 @@ function makeCamera(sim, view) {
   const cosH = Math.cos(sim.heading);
   const chase = view !== 'cockpit';
   const titleCam = view === 'title';
-  const back = titleCam ? 58 : chase ? 30 : 0;
+  const back = titleCam ? 58 : chase ? 23 : 0;
   const cam = {
     x: sim.x - sinH * back,
     z: sim.z - cosH * back,
-    alt: sim.alt + (titleCam ? 5 : chase ? 8 : 1.6),
+    alt: sim.alt + (titleCam ? 5 : chase ? 5.2 : 1.6),
     sinH,
     cosH,
     horizonY: H * 0.44 + Math.tan(sim.pitch * 0.5) * FOCAL,
@@ -155,14 +155,14 @@ function drawSky(ctx, sim, cam) {
   const sunX = W / 2 + Math.tan(clamp(rel, -1.2, 1.2)) * FOCAL;
   const sunY = cam.horizonY - 205 - sky.warm * 30;
   if (Math.abs(rel) < 1.25) {
-    const glow = ctx.createRadialGradient(sunX, sunY, 6, sunX, sunY, 330);
+    const glow = ctx.createRadialGradient(sunX, sunY, 6, sunX, sunY, 390);
     glow.addColorStop(0, sky.sun);
-    glow.addColorStop(0.25, 'rgba(255, 240, 190, 0.35)');
+    glow.addColorStop(0.25, 'rgba(255, 240, 190, 0.42)');
     glow.addColorStop(1, 'rgba(255, 240, 190, 0)');
     ctx.fillStyle = glow;
-    ctx.fillRect(sunX - 330, sunY - 330, 660, 660);
+    ctx.fillRect(sunX - 390, sunY - 390, 780, 780);
     ctx.beginPath();
-    ctx.arc(sunX, sunY, 27, 0, Math.PI * 2);
+    ctx.arc(sunX, sunY, 30, 0, Math.PI * 2);
     ctx.fillStyle = sky.sun;
     ctx.fill();
     // Warm wash bleeding across the sky toward the sun.
