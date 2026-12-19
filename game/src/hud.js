@@ -1,427 +1,388 @@
 // The lit instruments.
 //
 // Heading tape, airspeed and altitude tapes, the artificial
-// horizon, throttle and fuel, the mission panel with its minimap,
-// and the warnings a pilot actually flies by. Drawn over the scene
-// every frame from the flight state; in cockpit view the same
-// instruments sit larger on the glareshield.
+// horizon, throttle and fuel, the mission panel with its
+// minimap, and the warnings a pilot actually flies by. Drawn over
+// the scene every frame from the flight state; in cockpit view
+// the same instruments sit larger on the glareshield.
 
 import { HUD, PLANE, WORLD } from './config.js';
 import { headingDegrees, nextRing, objectiveVector } from './flight.js';
 import { clamp } from './random.js';
 
-const TYPEFACE = 'system-ui, "Segoe UI", sans-serif';
+const FONT_STACK = 'system-ui, "Segoe UI", sans-serif';
 
 /** A rounded instrument panel with a lit edge. */
-function paintPanel(ctx, x, y, width, height) {
-  ctx.fillStyle = HUD.panel;
-  ctx.strokeStyle = HUD.panelEdge;
-  ctx.lineWidth = 1.2;
-  ctx.beginPath();
-  ctx.roundRect(x, y, width, height, 8);
-  ctx.fill();
-  ctx.stroke();
+function drawPanel(g, x, y, w, h) {
+  g.fillStyle = HUD.panel;
+  g.strokeStyle = HUD.panelEdge;
+  g.lineWidth = 1.2;
+  g.beginPath();
+  g.roundRect(x, y, w, h, 8);
+  g.fill();
+  g.stroke();
 }
 
 /** A small-caps caption inside a panel. */
-function paintCaption(ctx, text, x, y, size = 11, colour = HUD.litDim) {
-  ctx.fillStyle = colour;
-  ctx.font = `600 ${size}px ${TYPEFACE}`;
-  ctx.textAlign = 'left';
-  ctx.fillText(text, x, y);
+function drawCaption(g, text, x, y, size = 11, colour = HUD.litDim) {
+  g.fillStyle = colour;
+  g.font = `600 ${size}px ${FONT_STACK}`;
+  g.textAlign = 'left';
+  g.fillText(text, x, y);
 }
 
 /** The heading tape across the top, current heading boxed at centre. */
-function paintCompassTape(ctx, flight, frameW) {
-  const tapeWidth = Math.min(430, frameW * 0.42);
-  const tapeX = frameW / 2 - tapeWidth / 2;
+function drawCompassTape(g, sim, W) {
+  const tapeW = Math.min(430, W * .42);
+  const tapeX = W / 2 - tapeW / 2;
   const tapeY = 12;
-  paintPanel(ctx, tapeX, tapeY, tapeWidth, 40);
+  drawPanel(g, tapeX, tapeY, tapeW, 40);
 
-  const heading = headingDegrees(flight);
-  const pixelsPerDegree = tapeWidth / 90;
+  const heading = headingDegrees(sim);
+  const pxPerDeg = tapeW / 90;
 
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(tapeX + 4, tapeY + 3, tapeWidth - 8, 34);
-  ctx.clip();
-  ctx.textAlign = 'center';
+  g.save();
+  g.beginPath();
+  g.rect(tapeX + 4, tapeY + 3, tapeW - 8, 34);
+  g.clip();
+  g.textAlign = 'center';
   const firstTick = Math.floor((heading - 50) / 5) * 5;
   for (let deg = firstTick; deg <= heading + 50; deg += 5) {
-    const shownDeg = ((deg % 360) + 360) % 360;
-    const tickX = frameW / 2 + (deg - heading) * pixelsPerDegree;
-    const isMajor = shownDeg % 30 === 0;
-    ctx.strokeStyle = isMajor ? HUD.lit : HUD.litDim;
-    ctx.lineWidth = isMajor ? 1.6 : 1;
-    ctx.beginPath();
-    ctx.moveTo(tickX, tapeY + 30);
-    ctx.lineTo(tickX, tapeY + (isMajor ? 20 : 25));
-    ctx.stroke();
-    if (isMajor) {
+    const shown = ((deg % 360) + 360) % 360;
+    const tickX = W / 2 + (deg - heading) * pxPerDeg;
+    const major = shown % 30 === 0;
+    g.strokeStyle = major ? HUD.lit : HUD.litDim;
+    g.lineWidth = major ? 1.6 : 1;
+    g.beginPath();
+    g.moveTo(tickX, tapeY + 30);
+    g.lineTo(tickX, tapeY + (major ? 20 : 25));
+    g.stroke();
+    if (major) {
       const cardinals = { 0: 'N', 90: 'E', 180: 'S', 270: 'W' };
-      ctx.fillStyle = cardinals[shownDeg] ? HUD.amber : HUD.text;
-      ctx.font = `700 13px ${TYPEFACE}`;
-      ctx.fillText(cardinals[shownDeg] || String(shownDeg / 10), tickX, tapeY + 16);
+      g.fillStyle = cardinals[shown] ? HUD.amber : HUD.text;
+      g.font = `700 13px ${FONT_STACK}`;
+      g.fillText(cardinals[shown] || String(shown / 10), tickX, tapeY + 16);
     }
   }
-  ctx.restore();
+  g.restore();
 
   // Current heading in a lit box at the centre of the tape.
-  ctx.fillStyle = '#06222b';
-  ctx.strokeStyle = HUD.lit;
-  ctx.beginPath();
-  ctx.roundRect(frameW / 2 - 27, tapeY + 24, 54, 22, 4);
-  ctx.fill();
-  ctx.stroke();
-  ctx.fillStyle = HUD.lit;
-  ctx.font = `700 15px ${TYPEFACE}`;
-  ctx.textAlign = 'center';
-  ctx.fillText(
-    `${String(Math.round(heading)).padStart(3, '0')}°`,
-    frameW / 2,
-    tapeY + 40,
-  );
+  g.fillStyle = '#06222b';
+  g.strokeStyle = HUD.lit;
+  g.beginPath();
+  g.roundRect(W / 2 - 27, tapeY + 24, 54, 22, 4);
+  g.fill();
+  g.stroke();
+  g.fillStyle = HUD.lit;
+  g.font = `700 15px ${FONT_STACK}`;
+  g.textAlign = 'center';
+  g.fillText(`${String(Math.round(heading)).padStart(3, '0')}°`, W / 2, tapeY + 40);
 }
 
 /** A vertical tape — airspeed or altitude — with a boxed current value. */
-function paintTape(ctx, x, y, height, value, stepSize, formatValue, title, dangerBelow) {
-  paintPanel(ctx, x, y, 74, height);
-  paintCaption(ctx, title, x + 9, y + 17, 10);
+function drawTape(g, x, y, h, value, step, fmt, title, danger) {
+  drawPanel(g, x, y, 74, h);
+  drawCaption(g, title, x + 9, y + 17, 10);
 
-  const centreY = y + height / 2 + 6;
-  const pixelsPerUnit = (height - 46) / (stepSize * 6);
+  const centreY = y + h / 2 + 6;
+  const pxPerUnit = (h - 46) / (step * 6);
 
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(x + 3, y + 22, 68, height - 26);
-  ctx.clip();
-  ctx.textAlign = 'right';
-  const firstMark = Math.floor((value - stepSize * 3.2) / stepSize) * stepSize;
-  for (let mark = firstMark; mark <= value + stepSize * 3.2; mark += stepSize) {
+  g.save();
+  g.beginPath();
+  g.rect(x + 3, y + 22, 68, h - 26);
+  g.clip();
+  g.textAlign = 'right';
+  const firstMark = Math.floor((value - step * 3.2) / step) * step;
+  for (let mark = firstMark; mark <= value + step * 3.2; mark += step) {
     if (mark < 0) continue;
-    const markY = centreY - (mark - value) * pixelsPerUnit;
-    ctx.strokeStyle =
-      dangerBelow !== null && mark < dangerBelow ? HUD.warn : HUD.litDim;
-    ctx.beginPath();
-    ctx.moveTo(x + 52, markY);
-    ctx.lineTo(x + 66, markY);
-    ctx.stroke();
-    ctx.fillStyle = HUD.text;
-    ctx.font = `600 11px ${TYPEFACE}`;
-    ctx.fillText(formatValue(mark), x + 49, markY + 4);
+    const markY = centreY - (mark - value) * pxPerUnit;
+    g.strokeStyle = danger !== null && mark < danger ? HUD.warn : HUD.litDim;
+    g.beginPath();
+    g.moveTo(x + 52, markY);
+    g.lineTo(x + 66, markY);
+    g.stroke();
+    g.fillStyle = HUD.text;
+    g.font = `600 11px ${FONT_STACK}`;
+    g.fillText(fmt(mark), x + 49, markY + 4);
   }
-  ctx.restore();
+  g.restore();
 
-  const inDanger = dangerBelow !== null && value < dangerBelow;
-  ctx.fillStyle = '#06222b';
-  ctx.strokeStyle = inDanger ? HUD.warn : HUD.lit;
-  ctx.beginPath();
-  ctx.roundRect(x + 7, centreY - 12, 60, 24, 4);
-  ctx.fill();
-  ctx.stroke();
-  ctx.fillStyle = inDanger ? HUD.warn : HUD.lit;
-  ctx.font = `700 15px ${TYPEFACE}`;
-  ctx.textAlign = 'center';
-  ctx.fillText(formatValue(Math.round(value)), x + 37, centreY + 5);
+  const inDanger = danger !== null && value < danger;
+  g.fillStyle = '#06222b';
+  g.strokeStyle = inDanger ? HUD.warn : HUD.lit;
+  g.beginPath();
+  g.roundRect(x + 7, centreY - 12, 60, 24, 4);
+  g.fill();
+  g.stroke();
+  g.fillStyle = inDanger ? HUD.warn : HUD.lit;
+  g.font = `700 15px ${FONT_STACK}`;
+  g.textAlign = 'center';
+  g.fillText(fmt(Math.round(value)), x + 37, centreY + 5);
 }
 
 /** The artificial horizon: pitch ladder, aircraft symbol, roll pointer. */
-function paintHorizon(ctx, flight, centreX, centreY, radius) {
-  ctx.save();
-  ctx.beginPath();
-  ctx.arc(centreX, centreY, radius, 0, Math.PI * 2);
-  ctx.clip();
-  ctx.translate(centreX, centreY);
-  ctx.rotate(-flight.roll);
+function drawHorizon(g, sim, cx, cy, r) {
+  g.save();
+  g.beginPath();
+  g.arc(cx, cy, r, 0, Math.PI * 2);
+  g.clip();
+  g.translate(cx, cy);
+  g.rotate(-sim.roll);
 
-  const pitchOffset = clamp(flight.pitch, -0.6, 0.6) * radius * 1.5;
-  ctx.fillStyle = '#2f7fc4';
-  ctx.fillRect(-radius * 1.6, -radius * 1.6 + pitchOffset, radius * 3.2, radius * 1.6);
-  ctx.fillStyle = '#7a5a34';
-  ctx.fillRect(-radius * 1.6, pitchOffset, radius * 3.2, radius * 1.6);
+  const pitchOff = clamp(sim.pitch, -.6, .6) * r * 1.5;
+  g.fillStyle = '#2f7fc4';
+  g.fillRect(-r * 1.6, -r * 1.6 + pitchOff, r * 3.2, r * 1.6);
+  g.fillStyle = '#7a5a34';
+  g.fillRect(-r * 1.6, pitchOff, r * 3.2, r * 1.6);
 
-  ctx.strokeStyle = 'rgba(255,255,255,0.85)';
-  ctx.lineWidth = 1.4;
-  ctx.beginPath();
-  ctx.moveTo(-radius * 1.6, pitchOffset);
-  ctx.lineTo(radius * 1.6, pitchOffset);
-  ctx.stroke();
+  g.strokeStyle = 'rgba(255,255,255,0.85)';
+  g.lineWidth = 1.4;
+  g.beginPath();
+  g.moveTo(-r * 1.6, pitchOff);
+  g.lineTo(r * 1.6, pitchOff);
+  g.stroke();
 
-  ctx.strokeStyle = 'rgba(255,255,255,0.6)';
-  ctx.lineWidth = 1;
+  g.strokeStyle = 'rgba(255,255,255,0.6)';
+  g.lineWidth = 1;
   for (const ladderDeg of [-20, -10, 10, 20]) {
-    const ladderY = pitchOffset - ladderDeg * radius * 0.045;
-    const halfWidth = ladderDeg % 20 === 0 ? radius * 0.34 : radius * 0.2;
-    ctx.beginPath();
-    ctx.moveTo(-halfWidth, ladderY);
-    ctx.lineTo(halfWidth, ladderY);
-    ctx.stroke();
+    const ladderY = pitchOff - ladderDeg * r * .045;
+    const halfW = ladderDeg % 20 === 0 ? r * .34 : r * .2;
+    g.beginPath();
+    g.moveTo(-halfW, ladderY);
+    g.lineTo(halfW, ladderY);
+    g.stroke();
   }
-  ctx.restore();
+  g.restore();
 
   // Fixed aircraft symbol.
-  ctx.strokeStyle = HUD.amber;
-  ctx.lineWidth = 2.4;
-  ctx.beginPath();
-  ctx.moveTo(centreX - radius * 0.55, centreY);
-  ctx.lineTo(centreX - radius * 0.16, centreY);
-  ctx.lineTo(centreX - radius * 0.1, centreY + radius * 0.1);
-  ctx.moveTo(centreX + radius * 0.55, centreY);
-  ctx.lineTo(centreX + radius * 0.16, centreY);
-  ctx.lineTo(centreX + radius * 0.1, centreY + radius * 0.1);
-  ctx.stroke();
-  ctx.fillStyle = HUD.amber;
-  ctx.beginPath();
-  ctx.arc(centreX, centreY, 2.4, 0, Math.PI * 2);
-  ctx.fill();
+  g.strokeStyle = HUD.amber;
+  g.lineWidth = 2.4;
+  g.beginPath();
+  g.moveTo(cx - r * .55, cy);
+  g.lineTo(cx - r * .16, cy);
+  g.lineTo(cx - r * .1, cy + r * .1);
+  g.moveTo(cx + r * .55, cy);
+  g.lineTo(cx + r * .16, cy);
+  g.lineTo(cx + r * .1, cy + r * .1);
+  g.stroke();
+  g.fillStyle = HUD.amber;
+  g.beginPath();
+  g.arc(cx, cy, 2.4, 0, Math.PI * 2);
+  g.fill();
 
   // Roll pointer riding the rim of the ball.
-  const pointerAngle = -Math.PI / 2 - flight.roll;
-  ctx.beginPath();
-  ctx.moveTo(
-    centreX + Math.cos(pointerAngle) * radius * 0.94,
-    centreY + Math.sin(pointerAngle) * radius * 0.94,
-  );
-  ctx.lineTo(
-    centreX + Math.cos(pointerAngle + 0.12) * radius * 1.08,
-    centreY + Math.sin(pointerAngle + 0.12) * radius * 1.08,
-  );
-  ctx.lineTo(
-    centreX + Math.cos(pointerAngle - 0.12) * radius * 1.08,
-    centreY + Math.sin(pointerAngle - 0.12) * radius * 1.08,
-  );
-  ctx.closePath();
-  ctx.fill();
+  const pointerAngle = -Math.PI / 2 - sim.roll;
+  g.beginPath();
+  g.moveTo(cx + Math.cos(pointerAngle) * r * .94, cy + Math.sin(pointerAngle) * r * .94);
+  g.lineTo(cx + Math.cos(pointerAngle + .12) * r * 1.08, cy + Math.sin(pointerAngle + .12) * r * 1.08);
+  g.lineTo(cx + Math.cos(pointerAngle - .12) * r * 1.08, cy + Math.sin(pointerAngle - .12) * r * 1.08);
+  g.closePath();
+  g.fill();
 
-  ctx.strokeStyle = HUD.panelEdge;
-  ctx.lineWidth = 1.4;
-  ctx.beginPath();
-  ctx.arc(centreX, centreY, radius, 0, Math.PI * 2);
-  ctx.stroke();
+  g.strokeStyle = HUD.panelEdge;
+  g.lineWidth = 1.4;
+  g.beginPath();
+  g.arc(cx, cy, r, 0, Math.PI * 2);
+  g.stroke();
 }
 
 /** Throttle and fuel bars with numeric readouts. */
-function paintPower(ctx, flight, x, y) {
-  paintPanel(ctx, x, y, 150, 74);
+function drawPower(g, sim, x, y) {
+  drawPanel(g, x, y, 150, 74);
 
-  paintCaption(ctx, 'THROTTLE', x + 10, y + 17);
-  ctx.fillStyle = 'rgba(125,243,200,0.18)';
-  ctx.fillRect(x + 10, y + 23, 100, 9);
-  ctx.fillStyle = flight.engineOut ? HUD.warn : HUD.lit;
-  ctx.fillRect(x + 10, y + 23, 100 * flight.throttle, 9);
-  ctx.fillStyle = HUD.text;
-  ctx.font = `700 12px ${TYPEFACE}`;
-  ctx.textAlign = 'left';
-  ctx.fillText(`${Math.round(flight.throttle * 100)}%`, x + 116, y + 32);
+  drawCaption(g, 'THROTTLE', x + 10, y + 17);
+  g.fillStyle = 'rgba(125,243,200,0.18)';
+  g.fillRect(x + 10, y + 23, 100, 9);
+  g.fillStyle = sim.engineOut ? HUD.warn : HUD.lit;
+  g.fillRect(x + 10, y + 23, 100 * sim.throttle, 9);
+  g.fillStyle = HUD.text;
+  g.font = `700 12px ${FONT_STACK}`;
+  g.textAlign = 'left';
+  g.fillText(`${Math.round(sim.throttle * 100)}%`, x + 116, y + 32);
 
-  paintCaption(ctx, 'FUEL', x + 10, y + 51);
-  ctx.fillStyle = 'rgba(255,200,87,0.18)';
-  ctx.fillRect(x + 10, y + 57, 100, 9);
-  ctx.fillStyle = flight.fuel < 15 ? HUD.warn : HUD.amber;
-  ctx.fillRect(
-    x + 10,
-    y + 57,
-    100 * clamp(flight.fuel / flight.mission.fuel, 0, 1),
-    9,
-  );
-  ctx.fillStyle = HUD.text;
-  ctx.fillText(`${Math.ceil(flight.fuel)}`, x + 116, y + 66);
+  drawCaption(g, 'FUEL', x + 10, y + 51);
+  g.fillStyle = 'rgba(255,200,87,0.18)';
+  g.fillRect(x + 10, y + 57, 100, 9);
+  g.fillStyle = sim.fuel < 15 ? HUD.warn : HUD.amber;
+  g.fillRect(x + 10, y + 57, 100 * clamp(sim.fuel / sim.mission.fuel, 0, 1), 9);
+  g.fillStyle = HUD.text;
+  g.fillText(`${Math.ceil(sim.fuel)}`, x + 116, y + 66);
 }
 
 /** Score, ring progress, mission clock and the objective line. */
-function paintMissionPanel(ctx, flight, x, y) {
-  paintPanel(ctx, x, y, 196, 108);
-  paintCaption(
-    ctx,
-    `MISSION ${flight.mission.id} · ${flight.mission.name.toUpperCase()}`,
-    x + 10,
-    y + 17,
-    10,
-  );
+function drawMissionPanel(g, sim, x, y) {
+  drawPanel(g, x, y, 196, 108);
+  drawCaption(g, `MISSION ${sim.mission.id} · ${sim.mission.name.toUpperCase()}`, x + 10, y + 17, 10);
 
-  ctx.fillStyle = HUD.text;
-  ctx.font = `700 21px ${TYPEFACE}`;
-  ctx.textAlign = 'left';
-  ctx.fillText(`${flight.score}`, x + 10, y + 42);
-  paintCaption(ctx, 'SCORE', x + 10, y + 56, 9);
+  g.fillStyle = HUD.text;
+  g.font = `700 21px ${FONT_STACK}`;
+  g.textAlign = 'left';
+  g.fillText(`${sim.score}`, x + 10, y + 42);
+  drawCaption(g, 'SCORE', x + 10, y + 56, 9);
 
-  const ringsDone = flight.rings.filter((gate) => gate.passed).length;
-  ctx.fillStyle = HUD.lit;
-  ctx.font = `700 17px ${TYPEFACE}`;
-  ctx.fillText(`${ringsDone}/${flight.rings.length}`, x + 96, y + 42);
-  paintCaption(ctx, 'RINGS', x + 96, y + 56, 9);
+  const ringsDone = sim.rings.filter((ring) => ring.passed).length;
+  g.fillStyle = HUD.lit;
+  g.font = `700 17px ${FONT_STACK}`;
+  g.fillText(`${ringsDone}/${sim.rings.length}`, x + 96, y + 42);
+  drawCaption(g, 'RINGS', x + 96, y + 56, 9);
 
-  const wholeMinutes = Math.floor(flight.time / 60);
-  const wholeSeconds = Math.floor(flight.time % 60);
-  ctx.fillStyle = HUD.text;
-  ctx.font = `700 17px ${TYPEFACE}`;
-  ctx.fillText(
-    `${wholeMinutes}:${String(wholeSeconds).padStart(2, '0')}`,
-    x + 150,
-    y + 42,
-  );
-  paintCaption(ctx, 'TIME', x + 150, y + 56, 9);
+  const minutes = Math.floor(sim.time / 60);
+  const seconds = Math.floor(sim.time % 60);
+  g.fillStyle = HUD.text;
+  g.font = `700 17px ${FONT_STACK}`;
+  g.fillText(`${minutes}:${String(seconds).padStart(2, '0')}`, x + 150, y + 42);
+  drawCaption(g, 'TIME', x + 150, y + 56, 9);
 
   // One pip per ring: lit when flown, red when missed, amber next.
-  flight.rings.forEach((gate, idx) => {
-    const pipX = x + 12 + idx * 15;
-    ctx.fillStyle = gate.passed
-      ? HUD.lit
-      : gate.missed
-        ? HUD.warn
-        : idx === flight.ringIndex
-          ? HUD.amber
-          : 'rgba(125,243,200,0.3)';
-    ctx.beginPath();
-    ctx.arc(pipX, y + 70, 4.6, 0, Math.PI * 2);
-    ctx.fill();
-  });
+  for (let i = 0; i < sim.rings.length; i++) {
+    const ring = sim.rings[i];
+    const pipX = x + 12 + i * 15;
+    if (ring.passed) g.fillStyle = HUD.lit;
+    else if (ring.missed) g.fillStyle = HUD.warn;
+    else if (i === sim.ringIndex) g.fillStyle = HUD.amber;
+    else g.fillStyle = 'rgba(125,243,200,0.3)';
+    g.beginPath();
+    g.arc(pipX, y + 70, 4.6, 0, Math.PI * 2);
+    g.fill();
+  }
 
-  const objectiveText = nextRing(flight)
-    ? `NEXT: RING ${flight.ringIndex + 1}`
+  const objectiveText = nextRing(sim)
+    ? `NEXT: RING ${sim.ringIndex + 1}`
     : 'NEXT: LAND ON RUNWAY 36';
-  ctx.fillStyle = HUD.amber;
-  ctx.font = `700 12px ${TYPEFACE}`;
-  ctx.fillText(objectiveText, x + 10, y + 94);
+  g.fillStyle = HUD.amber;
+  g.font = `700 12px ${FONT_STACK}`;
+  g.fillText(objectiveText, x + 10, y + 94);
 }
 
 /**
  * The minimap: river, runway, town, the course and the plane,
  * north up and centred on the aircraft.
  */
-function paintMinimap(ctx, flight, x, y, size) {
-  paintPanel(ctx, x, y, size, size);
-  const mapScale = size / 2500;
-  const project = (worldX, worldZ) => [
-    x + size / 2 + (worldX - flight.x) * mapScale,
-    y + size / 2 - (worldZ - flight.z) * mapScale,
+function drawMinimap(g, sim, x, y, size) {
+  drawPanel(g, x, y, size, size);
+  const scale = size / 2500;
+  const project = (wx, wz) => [
+    x + size / 2 + (wx - sim.x) * scale,
+    y + size / 2 - (wz - sim.z) * scale,
   ];
 
-  ctx.save();
-  ctx.beginPath();
-  ctx.roundRect(x + 3, y + 3, size - 6, size - 6, 6);
-  ctx.clip();
+  g.save();
+  g.beginPath();
+  g.roundRect(x + 3, y + 3, size - 6, size - 6, 6);
+  g.clip();
 
   // A hint of the river.
-  ctx.strokeStyle = 'rgba(90,170,230,0.7)';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
+  g.strokeStyle = 'rgba(90,170,230,0.7)';
+  g.lineWidth = 2;
+  g.beginPath();
   for (let depth = 0; depth <= 4200; depth += 200) {
-    const [mapX, mapY] = project(210 + Math.sin(depth * 0.0011) * 190, depth);
-    if (depth === 0) ctx.moveTo(mapX, mapY);
-    else ctx.lineTo(mapX, mapY);
+    const [mx, my] = project(210 + Math.sin(depth * .0011) * 190, depth);
+    if (depth === 0) g.moveTo(mx, my);
+    else g.lineTo(mx, my);
   }
-  ctx.stroke();
+  g.stroke();
 
   // The runway strip.
-  const [runwayX, runwayY] = project(WORLD.runway.x, WORLD.runway.z);
-  ctx.fillStyle = '#e8ecf0';
-  ctx.fillRect(
-    runwayX - 2,
-    runwayY - WORLD.runway.length * mapScale,
-    4,
-    WORLD.runway.length * mapScale,
-  );
+  const [rwyX, rwyY] = project(WORLD.runway.x, WORLD.runway.z);
+  g.fillStyle = '#e8ecf0';
+  g.fillRect(rwyX - 2, rwyY - WORLD.runway.length * scale, 4, WORLD.runway.length * scale);
 
   // The town.
   const [townX, townY] = project(WORLD.town.x, WORLD.town.z);
-  ctx.fillStyle = 'rgba(255,200,120,0.8)';
-  ctx.beginPath();
-  ctx.arc(townX, townY, 4, 0, Math.PI * 2);
-  ctx.fill();
+  g.fillStyle = 'rgba(255,200,120,0.8)';
+  g.beginPath();
+  g.arc(townX, townY, 4, 0, Math.PI * 2);
+  g.fill();
 
   // The dashed course line threading the rings in order.
-  ctx.strokeStyle = 'rgba(255,200,87,0.4)';
-  ctx.lineWidth = 1.2;
-  ctx.setLineDash([3, 3]);
-  ctx.beginPath();
-  flight.rings.forEach((gate, idx) => {
-    const [mapX, mapY] = project(gate.x, gate.z);
-    if (idx === 0) ctx.moveTo(mapX, mapY);
-    else ctx.lineTo(mapX, mapY);
-  });
-  ctx.stroke();
-  ctx.setLineDash([]);
+  g.strokeStyle = 'rgba(255,200,87,0.4)';
+  g.lineWidth = 1.2;
+  g.setLineDash([3, 3]);
+  g.beginPath();
+  for (let i = 0; i < sim.rings.length; i++) {
+    const [mx, my] = project(sim.rings[i].x, sim.rings[i].z);
+    if (i === 0) g.moveTo(mx, my);
+    else g.lineTo(mx, my);
+  }
+  g.stroke();
+  g.setLineDash([]);
 
   // The rings themselves.
-  flight.rings.forEach((gate, idx) => {
-    const [mapX, mapY] = project(gate.x, gate.z);
-    ctx.strokeStyle = gate.passed
-      ? HUD.litDim
-      : gate.missed
-        ? HUD.warn
-        : idx === flight.ringIndex
-          ? HUD.amber
-          : HUD.lit;
-    ctx.lineWidth = idx === flight.ringIndex ? 2 : 1.2;
-    ctx.beginPath();
-    ctx.arc(mapX, mapY, idx === flight.ringIndex ? 4.4 : 3, 0, Math.PI * 2);
-    ctx.stroke();
-  });
+  for (let i = 0; i < sim.rings.length; i++) {
+    const ring = sim.rings[i];
+    const [mx, my] = project(ring.x, ring.z);
+    if (ring.passed) g.strokeStyle = HUD.litDim;
+    else if (ring.missed) g.strokeStyle = HUD.warn;
+    else if (i === sim.ringIndex) g.strokeStyle = HUD.amber;
+    else g.strokeStyle = HUD.lit;
+    g.lineWidth = i === sim.ringIndex ? 2 : 1.2;
+    g.beginPath();
+    g.arc(mx, my, i === sim.ringIndex ? 4.4 : 3, 0, Math.PI * 2);
+    g.stroke();
+  }
 
   // The plane as a heading arrow.
-  const [planeX, planeY] = project(flight.x, flight.z);
-  ctx.save();
-  ctx.translate(planeX, planeY);
-  ctx.rotate(flight.heading);
-  ctx.fillStyle = '#ffffff';
-  ctx.beginPath();
-  ctx.moveTo(0, -6);
-  ctx.lineTo(4, 5);
-  ctx.lineTo(0, 2.4);
-  ctx.lineTo(-4, 5);
-  ctx.closePath();
-  ctx.fill();
-  ctx.restore();
+  const [px, py] = project(sim.x, sim.z);
+  g.save();
+  g.translate(px, py);
+  g.rotate(sim.heading);
+  g.fillStyle = '#ffffff';
+  g.beginPath();
+  g.moveTo(0, -6);
+  g.lineTo(4, 5);
+  g.lineTo(0, 2.4);
+  g.lineTo(-4, 5);
+  g.closePath();
+  g.fill();
+  g.restore();
 
-  ctx.restore();
-  paintCaption(ctx, 'N ↑', x + size - 30, y + 15, 10, HUD.amber);
+  g.restore();
+  drawCaption(g, 'N ↑', x + size - 30, y + 15, 10, HUD.amber);
 }
 
 /** The combo chip: centred rings in a row pay extra. */
-function paintComboChip(ctx, flight, x, y) {
-  if (flight.combo < 2) return;
-  paintPanel(ctx, x, y, 118, 34);
-  ctx.fillStyle = HUD.amber;
-  ctx.font = `800 15px ${TYPEFACE}`;
-  ctx.textAlign = 'left';
-  ctx.fillText(`COMBO ×${flight.combo}`, x + 10, y + 22);
-  for (let pip = 0; pip < flight.combo; pip += 1) {
-    ctx.fillStyle = pip < flight.combo ? '#ff9d3c' : 'rgba(255,157,60,0.25)';
-    ctx.beginPath();
-    ctx.arc(x + 88 + pip * 5, y + 17, 2, 0, Math.PI * 2);
-    ctx.fill();
+function drawComboChip(g, sim, x, y) {
+  if (sim.combo < 2) return;
+  drawPanel(g, x, y, 118, 34);
+  g.fillStyle = HUD.amber;
+  g.font = `800 15px ${FONT_STACK}`;
+  g.textAlign = 'left';
+  g.fillText(`COMBO ×${sim.combo}`, x + 10, y + 22);
+  for (let pip = 0; pip < sim.combo; pip++) {
+    g.fillStyle = pip < sim.combo ? '#ff9d3c' : 'rgba(255,157,60,0.25)';
+    g.beginPath();
+    g.arc(x + 88 + pip * 5, y + 17, 2, 0, Math.PI * 2);
+    g.fill();
   }
 }
 
 /** Wind readout beside the compass: arrow and knots, relative to the nose. */
-function paintWindChip(ctx, flight, frameW) {
+function drawWindChip(g, sim, W) {
   const windNow =
-    flight.mission.wind *
-    (0.7 + 0.5 * Math.sin(flight.time * 0.35 + flight.windPhase));
-  if (windNow < 0.4) return;
+    sim.mission.wind * (.7 + .5 * Math.sin(sim.time * .35 + sim.windPhase));
+  if (windNow < .4) return;
 
-  const chipX = frameW / 2 + Math.min(430, frameW * 0.42) / 2 + 10;
-  paintPanel(ctx, chipX, 12, 104, 34);
+  const chipX = W / 2 + Math.min(430, W * .42) / 2 + 10;
+  drawPanel(g, chipX, 12, 104, 34);
 
   // The valley wind blows east; show it relative to the nose.
-  const relativeAngle = Math.atan2(1, 0) - flight.heading;
-  ctx.save();
-  ctx.translate(chipX + 18, 29);
-  ctx.rotate(relativeAngle + Math.PI / 2);
-  ctx.fillStyle = HUD.lit;
-  ctx.beginPath();
-  ctx.moveTo(0, -8);
-  ctx.lineTo(4.5, 5);
-  ctx.lineTo(-4.5, 5);
-  ctx.closePath();
-  ctx.fill();
-  ctx.restore();
+  const relativeAngle = Math.atan2(1, 0) - sim.heading;
+  g.save();
+  g.translate(chipX + 18, 29);
+  g.rotate(relativeAngle + Math.PI / 2);
+  g.fillStyle = HUD.lit;
+  g.beginPath();
+  g.moveTo(0, -8);
+  g.lineTo(4.5, 5);
+  g.lineTo(-4.5, 5);
+  g.closePath();
+  g.fill();
+  g.restore();
 
-  ctx.fillStyle = HUD.text;
-  ctx.font = `700 13px ${TYPEFACE}`;
-  ctx.textAlign = 'left';
-  ctx.fillText(`WIND ${Math.round(windNow * 1.94)} kt`, chipX + 30, 33);
+  g.fillStyle = HUD.text;
+  g.font = `700 13px ${FONT_STACK}`;
+  g.textAlign = 'left';
+  g.fillText(`WIND ${Math.round(windNow * 1.94)} kt`, chipX + 30, 33);
 }
 
 /**
@@ -429,197 +390,171 @@ function paintWindChip(ctx, flight, frameW) {
  * light green inside the touchdown envelope, so the grade is
  * never a surprise.
  */
-function paintLandingChecklist(ctx, flight, frameW, frameH) {
-  if (nextRing(flight) || flight.outcome) return;
+function drawLandingChecklist(g, sim, W, H) {
+  if (nextRing(sim) || sim.outcome) return;
   const checks = [
-    ['SPD', flight.speed < 96],
-    ['SINK', (flight.climbRate || 0) > -6],
-    ['BANK', Math.abs(flight.roll) < 0.3],
+    ['SPD', sim.speed < 96],
+    ['SINK', (sim.climbRate || 0) > -6],
+    ['BANK', Math.abs(sim.roll) < .3],
   ];
-  const chipWidth = 76;
-  const rowWidth = chipWidth * 3 + 16;
-  let chipX = frameW / 2 - rowWidth / 2;
-  const chipsY = frameH - 152;
+  const chipW = 76;
+  const rowW = chipW * 3 + 16;
+  let chipX = W / 2 - rowW / 2;
+  const chipsY = H - 152;
 
-  ctx.font = `700 12px ${TYPEFACE}`;
-  ctx.textAlign = 'center';
-  ctx.fillStyle = HUD.amber;
-  ctx.fillText('LANDING — RWY 36', frameW / 2, chipsY - 8);
+  g.font = `700 12px ${FONT_STACK}`;
+  g.textAlign = 'center';
+  g.fillStyle = HUD.amber;
+  g.fillText('LANDING — RWY 36', W / 2, chipsY - 8);
 
-  for (const [checkName, isOk] of checks) {
-    ctx.fillStyle = isOk ? 'rgba(20,70,45,0.85)' : 'rgba(80,40,20,0.85)';
-    ctx.strokeStyle = isOk ? HUD.lit : HUD.amber;
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    ctx.roundRect(chipX, chipsY, chipWidth, 26, 6);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = isOk ? HUD.lit : HUD.amber;
-    ctx.fillText(`${isOk ? '✓' : '·'} ${checkName}`, chipX + chipWidth / 2, chipsY + 17);
-    chipX += chipWidth + 8;
+  for (const [name, ok] of checks) {
+    g.fillStyle = ok ? 'rgba(20,70,45,0.85)' : 'rgba(80,40,20,0.85)';
+    g.strokeStyle = ok ? HUD.lit : HUD.amber;
+    g.lineWidth = 1.2;
+    g.beginPath();
+    g.roundRect(chipX, chipsY, chipW, 26, 6);
+    g.fill();
+    g.stroke();
+    g.fillStyle = ok ? HUD.lit : HUD.amber;
+    g.fillText(`${ok ? '✓' : '·'} ${name}`, chipX + chipW / 2, chipsY + 17);
+    chipX += chipW + 8;
   }
 }
 
 /** Centre reticle with the objective arrow and distance readout. */
-function paintObjectiveCue(ctx, flight, frameW, frameH) {
-  const centreX = frameW / 2;
-  const centreY = frameH * 0.46;
+function drawObjectiveCue(g, sim, W, H) {
+  const cx = W / 2;
+  const cy = H * .46;
 
-  ctx.strokeStyle = 'rgba(234,252,255,0.75)';
-  ctx.lineWidth = 1.4;
-  ctx.beginPath();
-  ctx.arc(centreX, centreY, 13, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(centreX - 22, centreY);
-  ctx.lineTo(centreX - 15, centreY);
-  ctx.moveTo(centreX + 15, centreY);
-  ctx.lineTo(centreX + 22, centreY);
-  ctx.stroke();
+  g.strokeStyle = 'rgba(234,252,255,0.75)';
+  g.lineWidth = 1.4;
+  g.beginPath();
+  g.arc(cx, cy, 13, 0, Math.PI * 2);
+  g.stroke();
+  g.beginPath();
+  g.moveTo(cx - 22, cy);
+  g.lineTo(cx - 15, cy);
+  g.moveTo(cx + 15, cy);
+  g.lineTo(cx + 22, cy);
+  g.stroke();
 
-  const { distance, relativeBearing, isRunway } = objectiveVector(flight);
+  const { distance, relativeBearing, isRunway } = objectiveVector(sim);
 
   // An arrow orbiting the reticle, pointing at the objective.
-  const arrowX = centreX + Math.sin(relativeBearing) * 44;
-  const arrowY = centreY - Math.cos(relativeBearing) * 44;
-  ctx.save();
-  ctx.translate(arrowX, arrowY);
-  ctx.rotate(relativeBearing);
-  ctx.fillStyle = HUD.amber;
-  ctx.beginPath();
-  ctx.moveTo(0, -8);
-  ctx.lineTo(5.5, 6);
-  ctx.lineTo(-5.5, 6);
-  ctx.closePath();
-  ctx.fill();
-  ctx.restore();
+  const arrowX = cx + Math.sin(relativeBearing) * 44;
+  const arrowY = cy - Math.cos(relativeBearing) * 44;
+  g.save();
+  g.translate(arrowX, arrowY);
+  g.rotate(relativeBearing);
+  g.fillStyle = HUD.amber;
+  g.beginPath();
+  g.moveTo(0, -8);
+  g.lineTo(5.5, 6);
+  g.lineTo(-5.5, 6);
+  g.closePath();
+  g.fill();
+  g.restore();
 
-  const distanceText = `${isRunway ? 'RWY' : 'RING'} ${
-    distance >= 1000
-      ? `${(distance / 1000).toFixed(1)} km`
-      : `${Math.round(distance)} m`
-  }`;
-  ctx.font = `700 13px ${TYPEFACE}`;
-  const pillWidth = ctx.measureText(distanceText).width + 18;
-  ctx.fillStyle = 'rgba(6,18,24,0.72)';
-  ctx.beginPath();
-  ctx.roundRect(centreX - pillWidth / 2, centreY + 72, pillWidth, 20, 6);
-  ctx.fill();
-  ctx.fillStyle = HUD.text;
-  ctx.textAlign = 'center';
-  ctx.fillText(distanceText, centreX, centreY + 86);
+  const rangeText = distance >= 1000
+    ? `${(distance / 1000).toFixed(1)} km`
+    : `${Math.round(distance)} m`;
+  const distanceText = `${isRunway ? 'RWY' : 'RING'} ${rangeText}`;
+  g.font = `700 13px ${FONT_STACK}`;
+  const pillW = g.measureText(distanceText).width + 18;
+  g.fillStyle = 'rgba(6,18,24,0.72)';
+  g.beginPath();
+  g.roundRect(cx - pillW / 2, cy + 72, pillW, 20, 6);
+  g.fill();
+  g.fillStyle = HUD.text;
+  g.textAlign = 'center';
+  g.fillText(distanceText, cx, cy + 86);
 }
 
 /** Flashing warnings and the ring-scored popup. */
-function paintWarnings(ctx, flight, frameW, frameH) {
+function drawWarnings(g, sim, W, H) {
   const active = [];
-  if (flight.stalled) active.push(['STALL — NOSE DOWN', HUD.warn]);
-  if (flight.engineOut) {
+  if (sim.stalled) active.push(['STALL — NOSE DOWN', HUD.warn]);
+  if (sim.engineOut) {
     active.push(['ENGINE OUT — GLIDE TO THE RUNWAY', HUD.warn]);
-  } else if (flight.fuel < 15) {
+  } else if (sim.fuel < 15) {
     active.push(['LOW FUEL', HUD.amber]);
   }
-  if (flight.alt < 26 && (flight.climbRate || 0) < -4 && !flight.outcome) {
+  if (sim.alt < 26 && (sim.climbRate || 0) < -4 && !sim.outcome) {
     active.push(['PULL UP', HUD.warn]);
   }
-  if (flight.speed < PLANE.stallSpeed + 8 && !flight.stalled) {
+  if (sim.speed < PLANE.stallSpeed + 8 && !sim.stalled) {
     active.push(['SPEED LOW', HUD.amber]);
   }
 
-  active.forEach(([warningText, warningColour], idx) => {
-    if (Math.sin(flight.time * 7 + idx) < -0.55) return; // blink
-    ctx.font = `800 19px ${TYPEFACE}`;
-    ctx.textAlign = 'center';
-    const pillWidth = ctx.measureText(warningText).width + 34;
-    paintPanel(ctx, frameW / 2 - pillWidth / 2, frameH * 0.2 + idx * 40, pillWidth, 32);
-    ctx.fillStyle = warningColour;
-    ctx.fillText(warningText, frameW / 2, frameH * 0.2 + idx * 40 + 22);
-  });
+  for (let i = 0; i < active.length; i++) {
+    const [text, colour] = active[i];
+    if (Math.sin(sim.time * 7 + i) < -.55) continue; // blink
+    g.font = `800 19px ${FONT_STACK}`;
+    g.textAlign = 'center';
+    const pillW = g.measureText(text).width + 34;
+    drawPanel(g, W / 2 - pillW / 2, H * .2 + i * 40, pillW, 32);
+    g.fillStyle = colour;
+    g.fillText(text, W / 2, H * .2 + i * 40 + 22);
+  }
 
   // The ring popup: pops in with a scale kick, fades over two seconds.
-  if (flight.lastRing && flight.time - flight.lastRing.at < 2) {
-    const popupAge = flight.time - flight.lastRing.at;
-    const popupAlpha = clamp(1 - popupAge / 2, 0, 1);
-    const scaleKick = 1 + Math.max(0, 0.35 - popupAge * 1.9);
-    ctx.globalAlpha = popupAlpha;
-    ctx.textAlign = 'center';
-    if (flight.lastRing.points > 0) {
-      ctx.fillStyle = HUD.lit;
-      ctx.font = `800 ${(30 + flight.lastRing.centred * 10) * scaleKick}px ${TYPEFACE}`;
-      ctx.fillText(`+${flight.lastRing.points}`, frameW / 2, frameH * 0.245 - popupAge * 14);
-      ctx.font = `700 14px ${TYPEFACE}`;
-      ctx.fillStyle = HUD.amber;
-      const praiseLine =
-        flight.lastRing.centred > 0.72 ? 'THROUGH THE MIDDLE!' : 'RING CLEAR';
-      const comboSuffix =
-        flight.lastRing.combo >= 2 ? ` · COMBO ×${flight.lastRing.combo}` : '';
-      ctx.fillText(
-        praiseLine + comboSuffix,
-        frameW / 2,
-        frameH * 0.245 + 24 - popupAge * 14,
-      );
+  if (sim.lastRing && sim.time - sim.lastRing.at < 2) {
+    const age = sim.time - sim.lastRing.at;
+    const alpha = clamp(1 - age / 2, 0, 1);
+    const kick = 1 + Math.max(0, .35 - age * 1.9);
+    g.globalAlpha = alpha;
+    g.textAlign = 'center';
+    if (sim.lastRing.points > 0) {
+      g.fillStyle = HUD.lit;
+      g.font = `800 ${(30 + sim.lastRing.centred * 10) * kick}px ${FONT_STACK}`;
+      g.fillText(`+${sim.lastRing.points}`, W / 2, H * .245 - age * 14);
+      g.font = `700 14px ${FONT_STACK}`;
+      g.fillStyle = HUD.amber;
+      const praise = sim.lastRing.centred > .72 ? 'THROUGH THE MIDDLE!' : 'RING CLEAR';
+      const comboSuffix = sim.lastRing.combo >= 2 ? ` · COMBO ×${sim.lastRing.combo}` : '';
+      g.fillText(praise + comboSuffix, W / 2, H * .245 + 24 - age * 14);
     } else {
-      ctx.fillStyle = HUD.warn;
-      ctx.font = '800 24px ' + TYPEFACE;
-      ctx.fillText('RING MISSED', frameW / 2, frameH * 0.245 - popupAge * 14);
+      g.fillStyle = HUD.warn;
+      g.font = '800 24px ' + FONT_STACK;
+      g.fillText('RING MISSED', W / 2, H * .245 - age * 14);
     }
-    ctx.globalAlpha = 1;
+    g.globalAlpha = 1;
   }
 }
 
 /** Draw every instrument for the current frame. */
-export function drawHud(ctx, flight, viewName) {
-  const frameW = ctx.canvas.width;
-  const frameH = ctx.canvas.height;
+export function drawHud(g, sim, viewName) {
+  const W = g.canvas.width;
+  const H = g.canvas.height;
 
-  paintCompassTape(ctx, flight, frameW);
-  paintWindChip(ctx, flight, frameW);
-  paintMissionPanel(ctx, flight, 14, 12);
-  paintComboChip(ctx, flight, 222, 12);
-  paintMinimap(ctx, flight, frameW - 164, 12, 150);
+  drawCompassTape(g, sim, W);
+  drawWindChip(g, sim, W);
+  drawMissionPanel(g, sim, 14, 12);
+  drawComboChip(g, sim, 222, 12);
+  drawMinimap(g, sim, W - 164, 12, 150);
 
-  const tapeHeight = Math.min(300, frameH * 0.44);
-  paintTape(
-    ctx,
-    14,
-    frameH / 2 - tapeHeight / 2,
-    tapeHeight,
-    flight.speed,
-    10,
-    (value) => `${value}`,
-    'KNOTS',
-    PLANE.stallSpeed,
-  );
-  paintTape(
-    ctx,
-    frameW - 88,
-    frameH / 2 - tapeHeight / 2,
-    tapeHeight,
-    flight.alt * 3.28084,
-    100,
-    (value) => `${value}`,
-    'FEET',
-    null,
-  );
+  const tapeH = Math.min(300, H * .44);
+  drawTape(g, 14, H / 2 - tapeH / 2, tapeH, sim.speed, 10, (v) => `${v}`, 'KNOTS', PLANE.stallSpeed);
+  drawTape(g, W - 88, H / 2 - tapeH / 2, tapeH, sim.alt * 3.28084, 100, (v) => `${v}`, 'FEET', null);
 
-  const horizonRadius = viewName === 'cockpit' ? 62 : 50;
-  paintHorizon(ctx, flight, frameW / 2, frameH - horizonRadius - 16, horizonRadius);
-  paintPower(ctx, flight, 14, frameH - 88);
+  const horizonR = viewName === 'cockpit' ? 62 : 50;
+  drawHorizon(g, sim, W / 2, H - horizonR - 16, horizonR);
+  drawPower(g, sim, 14, H - 88);
 
   // Vertical-speed readout beside the horizon ball.
-  paintPanel(ctx, frameW / 2 + horizonRadius + 14, frameH - 88, 118, 74);
-  paintCaption(ctx, 'CLIMB', frameW / 2 + horizonRadius + 24, frameH - 71);
-  ctx.fillStyle = (flight.climbRate || 0) >= 0 ? HUD.lit : HUD.amber;
-  ctx.font = `700 17px ${TYPEFACE}`;
-  ctx.textAlign = 'left';
-  ctx.fillText(
-    `${(flight.climbRate || 0) >= 0 ? '+' : ''}${Math.round((flight.climbRate || 0) * 196.85)}`,
-    frameW / 2 + horizonRadius + 24,
-    frameH - 46,
+  drawPanel(g, W / 2 + horizonR + 14, H - 88, 118, 74);
+  drawCaption(g, 'CLIMB', W / 2 + horizonR + 24, H - 71);
+  g.fillStyle = (sim.climbRate || 0) >= 0 ? HUD.lit : HUD.amber;
+  g.font = `700 17px ${FONT_STACK}`;
+  g.textAlign = 'left';
+  g.fillText(
+    `${(sim.climbRate || 0) >= 0 ? '+' : ''}${Math.round((sim.climbRate || 0) * 196.85)}`,
+    W / 2 + horizonR + 24,
+    H - 46,
   );
-  paintCaption(ctx, 'FT/MIN', frameW / 2 + horizonRadius + 24, frameH - 30, 9);
+  drawCaption(g, 'FT/MIN', W / 2 + horizonR + 24, H - 30, 9);
 
-  paintObjectiveCue(ctx, flight, frameW, frameH);
-  paintLandingChecklist(ctx, flight, frameW, frameH);
-  paintWarnings(ctx, flight, frameW, frameH);
+  drawObjectiveCue(g, sim, W, H);
+  drawLandingChecklist(g, sim, W, H);
+  drawWarnings(g, sim, W, H);
 }

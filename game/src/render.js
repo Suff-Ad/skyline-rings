@@ -2,46 +2,42 @@
 //
 // World points pass through a pinhole camera that sits behind the
 // plane — or in the seat — and rolls partly with it, so banking
-// tilts the horizon while the aircraft still visibly banks against
-// it. Every shape is a canvas path: no images, no network.
+// tilts the horizon while the aircraft still visibly banks
+// against it. Every shape is a canvas path: no images, no network.
 
 import { WORLD } from './config.js';
 import {
-  FIELD_CELL,
-  fieldColourAt,
-  groundHeightAt,
-  riverCenterAt,
-  roadCenterAt,
-  RIVER_HALF_WIDTH,
-  ROAD_HALF_WIDTH,
+  FIELD_CELL, fieldColourAt, groundHeightAt,
+  riverCenterAt, roadCenterAt,
+  RIVER_HALF_WIDTH, ROAD_HALF_WIDTH,
 } from './terrain.js';
 import { clamp, hashCell, lerp, noise1 } from './random.js';
 import { drawPlayerPlane, drawTrafficPlane } from './plane.js';
 
 /** Camera offsets for the two views: behind the tail, or in the seat. */
 export const CAMERAS = {
-  chase: { back: 27, up: 7.5, rollFollow: 0.55 },
-  cockpit: { back: 1.5, up: 2.4, rollFollow: 0.85 },
+  chase: { back: 27, up: 7.5, rollFollow: .55 },
+  cockpit: { back: 1.5, up: 2.4, rollFollow: .85 },
 };
 
 /** Build the per-frame camera from the flight state and canvas size. */
-export function makeCamera(flight, width, height, viewName) {
+export function makeCamera(sim, width, height, viewName) {
   const offsets = CAMERAS[viewName] || CAMERAS.chase;
-  const sinH = Math.sin(flight.heading);
-  const cosH = Math.cos(flight.heading);
+  const sinH = Math.sin(sim.heading);
+  const cosH = Math.cos(sim.heading);
   return {
     width,
     height,
     cx: width / 2,
-    cy: height * 0.46,
+    cy: height * .46,
     focal: height * 1.05,
-    camX: flight.x - sinH * offsets.back,
-    camZ: flight.z - cosH * offsets.back,
-    camAlt: flight.alt + offsets.up,
+    camX: sim.x - sinH * offsets.back,
+    camZ: sim.z - cosH * offsets.back,
+    camAlt: sim.alt + offsets.up,
     sinH,
     cosH,
-    pitchShift: Math.tan(flight.pitch) * height * 0.5,
-    rollCam: flight.roll * offsets.rollFollow,
+    pitchShift: Math.tan(sim.pitch) * height * .5,
+    rollCam: sim.roll * offsets.rollFollow,
     viewName,
   };
 }
@@ -51,256 +47,211 @@ export function makeCamera(flight, width, height, viewName) {
  * sits behind the camera. Screen points carry `d`, the forward
  * distance, for haze calculations.
  */
-export function project(camera, worldX, worldY, worldZ) {
-  const deltaX = worldX - camera.camX;
-  const deltaZ = worldZ - camera.camZ;
-  const forward = deltaX * camera.sinH + deltaZ * camera.cosH;
+export function project(cam, worldX, worldY, worldZ) {
+  const dx = worldX - cam.camX;
+  const dz = worldZ - cam.camZ;
+  const forward = dx * cam.sinH + dz * cam.cosH;
   if (forward < 2) return null;
-  const rightward = deltaX * camera.cosH - deltaZ * camera.sinH;
-  let screenX = camera.cx + (rightward / forward) * camera.focal;
-  let screenY =
-    camera.cy -
-    ((worldY - camera.camAlt) / forward) * camera.focal +
-    camera.pitchShift;
-  if (camera.rollCam !== 0) {
-    const relX = screenX - camera.cx;
-    const relY = screenY - camera.cy;
-    const cosRoll = Math.cos(-camera.rollCam);
-    const sinRoll = Math.sin(-camera.rollCam);
-    screenX = camera.cx + relX * cosRoll - relY * sinRoll;
-    screenY = camera.cy + relX * sinRoll + relY * cosRoll;
+  const rightward = dx * cam.cosH - dz * cam.sinH;
+  let sx = cam.cx + (rightward / forward) * cam.focal;
+  let sy = cam.cy - ((worldY - cam.camAlt) / forward) * cam.focal + cam.pitchShift;
+  if (cam.rollCam !== 0) {
+    const relX = sx - cam.cx;
+    const relY = sy - cam.cy;
+    const cosRoll = Math.cos(-cam.rollCam);
+    const sinRoll = Math.sin(-cam.rollCam);
+    sx = cam.cx + relX * cosRoll - relY * sinRoll;
+    sy = cam.cy + relX * sinRoll + relY * cosRoll;
   }
-  return { x: screenX, y: screenY, d: forward };
+  return { x: sx, y: sy, d: forward };
 }
 
 /** Parse a '#rrggbb' or 'rgb(r,g,b)' colour into [r, g, b]. */
-function parseRgb(colourText) {
-  if (colourText.startsWith('#')) {
-    const packed = parseInt(colourText.slice(1), 16);
-    return [(packed >> 16) & 255, (packed >> 8) & 255, packed & 255];
+function parseColour(text) {
+  if (text.startsWith('#')) {
+    const packed = parseInt(text.slice(1), 16);
+    return [(packed >> 16) & 0xff, (packed >> 8) & 0xff, packed & 0xff];
   }
-  const channels = colourText.match(/\d+/g) || [0, 0, 0];
+  const channels = text.match(/\d+/g) || [0, 0, 0];
   return [Number(channels[0]), Number(channels[1]), Number(channels[2])];
 }
 
 /** Blend two colours ('#rrggbb' or 'rgb(...)') by t in [0, 1]. */
-function blendColours(colourA, colourB, amount) {
-  const from = parseRgb(colourA);
-  const to = parseRgb(colourB);
-  const red = Math.round(lerp(from[0], to[0], amount));
-  const green = Math.round(lerp(from[1], to[1], amount));
-  const blue = Math.round(lerp(from[2], to[2], amount));
-  return `rgb(${red},${green},${blue})`;
+function mixColours(colourA, colourB, amount) {
+  const from = parseColour(colourA);
+  const to = parseColour(colourB);
+  const r = Math.round(lerp(from[0], to[0], amount));
+  const gCh = Math.round(lerp(from[1], to[1], amount));
+  const b = Math.round(lerp(from[2], to[2], amount));
+  return `rgb(${r},${gCh},${b})`;
 }
 
 /** Push a colour toward the horizon haze as distance grows. */
-function applyHaze(hexColour, distance, hazeColour) {
-  const blendAmount = clamp((distance - 1400) / 5600, 0, 0.45);
-  if (blendAmount <= 0) return hexColour;
-  return blendColours(hexColour, hazeColour, blendAmount);
+function hazed(hexColour, distance, hazeColour) {
+  const amount = clamp((distance - 1400) / 5600, 0, .45);
+  if (amount <= 0) return hexColour;
+  return mixColours(hexColour, hazeColour, amount);
 }
 
 /** Fill a projected quad; silently skip it when a corner is behind. */
-function fillQuad(ctx, cornerA, cornerB, cornerC, cornerD, fillStyle) {
-  if (!cornerA || !cornerB || !cornerC || !cornerD) return;
-  ctx.fillStyle = fillStyle;
-  ctx.beginPath();
-  ctx.moveTo(cornerA.x, cornerA.y);
-  ctx.lineTo(cornerB.x, cornerB.y);
-  ctx.lineTo(cornerC.x, cornerC.y);
-  ctx.lineTo(cornerD.x, cornerD.y);
-  ctx.closePath();
-  ctx.fill();
+function quad(g, a, b, c, d, style) {
+  if (!a || !b || !c || !d) return;
+  g.fillStyle = style;
+  g.beginPath();
+  g.moveTo(a.x, a.y);
+  g.lineTo(b.x, b.y);
+  g.lineTo(c.x, c.y);
+  g.lineTo(d.x, d.y);
+  g.closePath();
+  g.fill();
 }
 
 /**
  * The sky: mission gradient, the sun with its glow and flare
  * ghosts, high cirrus, and three parallax mountain layers.
  */
-function paintSky(ctx, camera, flight) {
-  const frameW = camera.width;
-  const frameH = camera.height;
-  const skyPalette = flight.mission.sky;
+function drawSky(g, cam, sim) {
+  const W = cam.width;
+  const H = cam.height;
+  const sky = sim.mission.sky;
 
-  const skyGradient = ctx.createLinearGradient(0, 0, 0, frameH * 0.72);
-  skyGradient.addColorStop(0, skyPalette.top);
-  skyGradient.addColorStop(0.55, skyPalette.mid);
-  skyGradient.addColorStop(1, skyPalette.horizon);
-  ctx.fillStyle = skyGradient;
-  ctx.fillRect(0, 0, frameW, frameH);
+  const skyGrad = g.createLinearGradient(0, 0, 0, H * .72);
+  skyGrad.addColorStop(0, sky.top);
+  skyGrad.addColorStop(.55, sky.mid);
+  skyGrad.addColorStop(1, sky.horizon);
+  g.fillStyle = skyGrad;
+  g.fillRect(0, 0, W, H);
 
   // The sun holds a fixed azimuth in the east-north-east, so
   // turning the plane sweeps it across the sky.
-  const sunAzimuth = 0.7;
-  let sunRelative = sunAzimuth - flight.heading;
-  while (sunRelative > Math.PI) sunRelative -= Math.PI * 2;
-  while (sunRelative < -Math.PI) sunRelative += Math.PI * 2;
-  if (Math.abs(sunRelative) < 1.35) {
-    const sunX = camera.cx + Math.tan(sunRelative) * camera.focal;
-    const sunY = camera.cy - camera.focal * 0.34 + camera.pitchShift;
+  const sunAzimuth = .7;
+  let sunRel = sunAzimuth - sim.heading;
+  while (sunRel > Math.PI) sunRel -= Math.PI * 2;
+  while (sunRel < -Math.PI) sunRel += Math.PI * 2;
+  if (Math.abs(sunRel) < 1.35) {
+    const sunX = cam.cx + Math.tan(sunRel) * cam.focal;
+    const sunY = cam.cy - cam.focal * .34 + cam.pitchShift;
 
     // A broad warm wash first, so that quarter of sky feels sunlit.
-    const wash = ctx.createRadialGradient(
-      sunX,
-      sunY,
-      10,
-      sunX,
-      sunY,
-      frameH * 0.95,
-    );
-    wash.addColorStop(0, `rgba(255,236,180,${0.22 + skyPalette.warm * 0.22})`);
+    const wash = g.createRadialGradient(sunX, sunY, 10, sunX, sunY, H * .95);
+    wash.addColorStop(0, `rgba(255,236,180,${.22 + sky.warm * .22})`);
     wash.addColorStop(1, 'rgba(255,236,180,0)');
-    ctx.fillStyle = wash;
-    ctx.fillRect(sunX - frameH * 0.95, sunY - frameH * 0.95, frameH * 1.9, frameH * 1.9);
+    g.fillStyle = wash;
+    g.fillRect(sunX - H * .95, sunY - H * .95, H * 1.9, H * 1.9);
 
-    const glow = ctx.createRadialGradient(
-      sunX,
-      sunY,
-      4,
-      sunX,
-      sunY,
-      frameH * 0.42,
-    );
+    const glow = g.createRadialGradient(sunX, sunY, 4, sunX, sunY, H * .42);
     glow.addColorStop(0, 'rgba(255,244,190,0.85)');
-    glow.addColorStop(0.25, 'rgba(255,230,160,0.35)');
+    glow.addColorStop(.25, 'rgba(255,230,160,0.35)');
     glow.addColorStop(1, 'rgba(255,230,160,0)');
-    ctx.fillStyle = glow;
-    ctx.fillRect(sunX - frameH * 0.42, sunY - frameH * 0.42, frameH * 0.84, frameH * 0.84);
+    g.fillStyle = glow;
+    g.fillRect(sunX - H * .42, sunY - H * .42, H * .84, H * .84);
 
-    ctx.fillStyle = skyPalette.sun;
-    ctx.beginPath();
-    ctx.arc(sunX, sunY, frameH * 0.032, 0, Math.PI * 2);
-    ctx.fill();
+    g.fillStyle = sky.sun;
+    g.beginPath();
+    g.arc(sunX, sunY, H * .032, 0, Math.PI * 2);
+    g.fill();
 
     // Two faint flare ghosts along the sun-to-centre axis.
-    for (const ghostT of [0.42, 0.78]) {
-      const ghostX = sunX + (camera.cx - sunX) * ghostT;
-      const ghostY = sunY + (camera.cy - sunY) * ghostT;
-      ctx.strokeStyle = 'rgba(255,240,200,0.13)';
-      ctx.lineWidth = 1.4;
-      ctx.beginPath();
-      ctx.arc(ghostX, ghostY, frameH * (0.02 + ghostT * 0.025), 0, Math.PI * 2);
-      ctx.stroke();
+    for (const ghostT of [.42, .78]) {
+      const ghostX = sunX + (cam.cx - sunX) * ghostT;
+      const ghostY = sunY + (cam.cy - sunY) * ghostT;
+      g.strokeStyle = 'rgba(255,240,200,0.13)';
+      g.lineWidth = 1.4;
+      g.beginPath();
+      g.arc(ghostX, ghostY, H * (.02 + ghostT * .025), 0, Math.PI * 2);
+      g.stroke();
     }
   }
 
-  paintCirrus(ctx, camera, flight);
+  drawCirrus(g, cam, sim);
 
   // Where flat ground at the view distance lands on screen: the
   // base line the mountain layers stand on.
   const farPoint = project(
-    camera,
-    camera.camX + camera.sinH * WORLD.viewDistance,
+    cam,
+    cam.camX + cam.sinH * WORLD.viewDistance,
     0,
-    camera.camZ + camera.cosH * WORLD.viewDistance,
+    cam.camZ + cam.cosH * WORLD.viewDistance,
   );
-  const horizonBaseY = farPoint ? farPoint.y : camera.cy + camera.pitchShift;
-  paintMountainLayer(ctx, camera, flight, horizonBaseY, 0.115, '#7d9cc4', 1.1, false);
-  paintMountainLayer(ctx, camera, flight, horizonBaseY, 0.085, '#5b7fae', 1.9, false);
-  paintMountainLayer(ctx, camera, flight, horizonBaseY, 0.05, '#46648c', 3.1, true);
+  const horizonY = farPoint ? farPoint.y : cam.cy + cam.pitchShift;
+  drawMountainLayer(g, cam, sim, horizonY, .115, '#7d9cc4', 1.1, false);
+  drawMountainLayer(g, cam, sim, horizonY, .085, '#5b7fae', 1.9, false);
+  drawMountainLayer(g, cam, sim, horizonY, .05, '#46648c', 3.1, true);
 
   // A soft haze band over the junction melts ridge and fields together.
-  const hazeBand = ctx.createLinearGradient(
-    0,
-    horizonBaseY - frameH * 0.055,
-    0,
-    horizonBaseY + frameH * 0.045,
-  );
+  const hazeBand = g.createLinearGradient(0, horizonY - H * .055, 0, horizonY + H * .045);
   hazeBand.addColorStop(0, 'rgba(207,233,247,0)');
-  hazeBand.addColorStop(0.55, 'rgba(207,233,247,0.2)');
+  hazeBand.addColorStop(.55, 'rgba(207,233,247,0.2)');
   hazeBand.addColorStop(1, 'rgba(207,233,247,0)');
-  ctx.fillStyle = hazeBand;
-  ctx.fillRect(0, horizonBaseY - frameH * 0.055, frameW, frameH * 0.1);
+  g.fillStyle = hazeBand;
+  g.fillRect(0, horizonY - H * .055, W, H * .1);
 }
 
 /** High cirrus: long thin streaks far above the cumulus. */
-function paintCirrus(ctx, camera, flight) {
-  const frameW = camera.width;
-  const frameH = camera.height;
-  ctx.fillStyle = 'rgba(255,255,255,0.13)';
-  for (let streak = 0; streak < 6; streak += 1) {
-    const streakX = ((flight.time * 1.1 + streak * 373) % (frameW * 1.5)) - frameW * 0.25;
-    const streakY =
-      frameH * (0.06 + hashCell(streak, 77) * 0.2) + camera.pitchShift * 0.6;
-    const streakLength = frameW * (0.16 + hashCell(streak, 31) * 0.22);
-    ctx.beginPath();
-    ctx.ellipse(
-      streakX,
-      streakY,
-      streakLength,
-      frameH * 0.008 + hashCell(streak, 9) * frameH * 0.008,
-      -0.03,
-      0,
-      Math.PI * 2,
-    );
-    ctx.fill();
+function drawCirrus(g, cam, sim) {
+  const W = cam.width;
+  const H = cam.height;
+  g.fillStyle = 'rgba(255,255,255,0.13)';
+  for (let s = 0; s < 6; s++) {
+    const sx = ((sim.time * 1.1 + s * 373) % (W * 1.5)) - W * .25;
+    const sy = H * (.06 + hashCell(s, 77) * .2) + cam.pitchShift * .6;
+    const len = W * (.16 + hashCell(s, 31) * .22);
+    g.beginPath();
+    g.ellipse(sx, sy, len, H * .008 + hashCell(s, 9) * H * .008, -.03, 0, Math.PI * 2);
+    g.fill();
   }
 }
 
 /**
- * One parallax mountain layer: faceted slopes lit on their eastern
- * faces, with snow caps on the tallest peaks when asked.
+ * One parallax mountain layer: faceted slopes lit on their
+ * eastern faces, with snow caps on the tallest peaks when asked.
  */
-function paintMountainLayer(
-  ctx,
-  camera,
-  flight,
-  baseY,
-  heightFraction,
-  baseColour,
-  parallaxFactor,
-  withSnow,
-) {
-  const frameW = camera.width;
-  const frameH = camera.height;
-  const scrollOffset = flight.heading * parallaxFactor * 10;
+function drawMountainLayer(g, cam, sim, baseY, heightFrac, baseColour, parallax, snow) {
+  const W = cam.width;
+  const H = cam.height;
+  const scroll = sim.heading * parallax * 10;
 
-  const ridgePoints = [];
-  for (let screenX = -20; screenX <= frameW + 20; screenX += 26) {
-    const sampleT = (screenX / frameW) * 9 + scrollOffset;
-    const peakHeight =
-      (noise1(sampleT, withSnow ? 21 : 13) * 0.65 +
-        noise1(sampleT * 2.7, 5) * 0.35) *
-      frameH *
-      heightFraction *
-      2.2;
-    ridgePoints.push({ x: screenX, y: baseY - peakHeight, peak: peakHeight });
+  const ridge = [];
+  for (let sx = -20; sx <= W + 20; sx += 26) {
+    const sampleT = (sx / W) * 9 + scroll;
+    const peakH =
+      (noise1(sampleT, snow ? 21 : 13) * .65 + noise1(sampleT * 2.7, 5) * .35) *
+      H * heightFrac * 2.2;
+    ridge.push({ x: sx, y: baseY - peakH, peak: peakH });
   }
 
   // Slopes facing the eastern sun catch light; the others fall dark.
-  const litFace = blendColours(baseColour, '#ffffff', 0.16);
-  const darkFace = blendColours(baseColour, '#16283e', 0.22);
-  for (let idx = 0; idx < ridgePoints.length - 1; idx += 1) {
-    const pointA = ridgePoints[idx];
-    const pointB = ridgePoints[idx + 1];
-    ctx.fillStyle = pointB.y < pointA.y ? litFace : darkFace;
-    ctx.beginPath();
-    ctx.moveTo(pointA.x, baseY + 30);
-    ctx.lineTo(pointA.x, pointA.y);
-    ctx.lineTo(pointB.x, pointB.y);
-    ctx.lineTo(pointB.x, baseY + 30);
-    ctx.closePath();
-    ctx.fill();
+  const litFace = mixColours(baseColour, '#ffffff', .16);
+  const darkFace = mixColours(baseColour, '#16283e', .22);
+  for (let i = 0; i < ridge.length - 1; i++) {
+    const a = ridge[i];
+    const b = ridge[i + 1];
+    g.fillStyle = b.y < a.y ? litFace : darkFace;
+    g.beginPath();
+    g.moveTo(a.x, baseY + 30);
+    g.lineTo(a.x, a.y);
+    g.lineTo(b.x, b.y);
+    g.lineTo(b.x, baseY + 30);
+    g.closePath();
+    g.fill();
   }
 
-  if (withSnow) {
-    ctx.fillStyle = 'rgba(245,250,255,0.92)';
-    for (let idx = 1; idx < ridgePoints.length - 1; idx += 1) {
-      const peak = ridgePoints[idx];
-      const isSummit =
-        peak.peak > frameH * 0.085 &&
-        peak.y < ridgePoints[idx - 1].y &&
-        peak.y < ridgePoints[idx + 1].y;
-      if (!isSummit) continue;
-      ctx.beginPath();
-      ctx.moveTo(peak.x - 13, peak.y + 11);
-      ctx.lineTo(peak.x, peak.y - 1);
-      ctx.lineTo(peak.x + 13, peak.y + 11);
-      ctx.lineTo(peak.x + 5, peak.y + 7);
-      ctx.lineTo(peak.x, peak.y + 12);
-      ctx.lineTo(peak.x - 5, peak.y + 7);
-      ctx.closePath();
-      ctx.fill();
+  if (snow) {
+    g.fillStyle = 'rgba(245,250,255,0.92)';
+    for (let i = 1; i < ridge.length - 1; i++) {
+      const peak = ridge[i];
+      const summit =
+        peak.peak > H * .085 && peak.y < ridge[i - 1].y && peak.y < ridge[i + 1].y;
+      if (!summit) continue;
+      g.beginPath();
+      g.moveTo(peak.x - 13, peak.y + 11);
+      g.lineTo(peak.x, peak.y - 1);
+      g.lineTo(peak.x + 13, peak.y + 11);
+      g.lineTo(peak.x + 5, peak.y + 7);
+      g.lineTo(peak.x, peak.y + 12);
+      g.lineTo(peak.x - 5, peak.y + 7);
+      g.closePath();
+      g.fill();
     }
   }
 }
@@ -310,35 +261,35 @@ function paintMountainLayer(
  * horizon, every corner lifted by the real terrain height so the
  * hills carry relief.
  */
-function paintGround(ctx, camera, flight) {
-  const hazeColour = flight.mission.sky.horizon;
+function drawGround(g, cam, sim) {
+  const hazeColour = sim.mission.sky.horizon;
 
   // Underlay first: hazed field colour from the horizon down, so
-  // no sky ever shows through at the far bands or frame edges. Its
-  // top edge follows the rolled horizon, not a straight line.
+  // no sky ever shows through at the far bands or frame edges.
+  // Its top edge follows the rolled horizon, not a straight line.
   const farPointAt = (lateral) =>
     project(
-      camera,
-      camera.camX + camera.sinH * WORLD.viewDistance + camera.cosH * lateral,
+      cam,
+      cam.camX + cam.sinH * WORLD.viewDistance + cam.cosH * lateral,
       0,
-      camera.camZ + camera.cosH * WORLD.viewDistance - camera.sinH * lateral,
+      cam.camZ + cam.cosH * WORLD.viewDistance - cam.sinH * lateral,
     );
-  const farLeft = farPointAt(-Math.tan(0.9) * WORLD.viewDistance);
-  const farRight = farPointAt(Math.tan(0.9) * WORLD.viewDistance);
-  ctx.fillStyle = applyHaze('#5d8a58', 3000, hazeColour);
-  ctx.beginPath();
-  ctx.moveTo(-4, (farLeft ? farLeft.y : camera.cy) - 3);
-  ctx.lineTo(camera.width + 4, (farRight ? farRight.y : camera.cy) - 3);
-  ctx.lineTo(camera.width + 4, camera.height + 4);
-  ctx.lineTo(-4, camera.height + 4);
-  ctx.closePath();
-  ctx.fill();
+  const farLeft = farPointAt(-Math.tan(.9) * WORLD.viewDistance);
+  const farRight = farPointAt(Math.tan(.9) * WORLD.viewDistance);
+  g.fillStyle = hazed('#5d8a58', 3000, hazeColour);
+  g.beginPath();
+  g.moveTo(-4, (farLeft ? farLeft.y : cam.cy) - 3);
+  g.lineTo(cam.width + 4, (farRight ? farRight.y : cam.cy) - 3);
+  g.lineTo(cam.width + 4, cam.height + 4);
+  g.lineTo(-4, cam.height + 4);
+  g.closePath();
+  g.fill();
 
-  const distanceBands = [];
+  const bands = [];
   let bandStart = 10;
   while (bandStart < WORLD.viewDistance) {
-    const bandEnd = bandStart + Math.max(6, bandStart * 0.12);
-    distanceBands.push([bandStart, bandEnd]);
+    const bandEnd = bandStart + Math.max(6, bandStart * .12);
+    bands.push([bandStart, bandEnd]);
     bandStart = bandEnd;
   }
 
@@ -346,68 +297,55 @@ function paintGround(ctx, camera, flight) {
   // each cell covers about the same screen width and the frame
   // edges never streak. The field of view reaches past the screen
   // corners so a hard bank never bares the underlay.
-  const halfFieldOfView = 0.97;
+  const halfFov = .97;
   const cellsAcross = 50;
 
-  for (let bandIdx = distanceBands.length - 1; bandIdx >= 0; bandIdx -= 1) {
-    const [nearDist, farDist] = distanceBands[bandIdx];
-    for (let cellIdx = 0; cellIdx < cellsAcross; cellIdx += 1) {
-      const angle0 = -halfFieldOfView + (cellIdx / cellsAcross) * halfFieldOfView * 2;
-      const angle1 =
-        -halfFieldOfView + ((cellIdx + 1) / cellsAcross) * halfFieldOfView * 2;
+  for (let bandIdx = bands.length - 1; bandIdx >= 0; bandIdx--) {
+    const [nearDist, farDist] = bands[bandIdx];
+    for (let cellIdx = 0; cellIdx < cellsAcross; cellIdx++) {
+      const angle0 = -halfFov + (cellIdx / cellsAcross) * halfFov * 2;
+      const angle1 = -halfFov + ((cellIdx + 1) / cellsAcross) * halfFov * 2;
 
-      const projectedCorners = [
+      const corners = [
         [Math.tan(angle0) * nearDist, nearDist],
         [Math.tan(angle1) * nearDist, nearDist],
         [Math.tan(angle1) * farDist, farDist],
         [Math.tan(angle0) * farDist, farDist],
-      ].map(([lateral, distance]) => {
-        const worldX = camera.camX + camera.sinH * distance + camera.cosH * lateral;
-        const worldZ = camera.camZ + camera.cosH * distance - camera.sinH * lateral;
-        return project(camera, worldX, groundHeightAt(worldX, worldZ), worldZ);
+      ].map(([lat, dist]) => {
+        const wx = cam.camX + cam.sinH * dist + cam.cosH * lat;
+        const wz = cam.camZ + cam.cosH * dist - cam.sinH * lat;
+        return project(cam, wx, groundHeightAt(wx, wz), wz);
       });
 
-      const midDistance = (nearDist + farDist) / 2;
-      const midLateral = Math.tan((angle0 + angle1) / 2) * midDistance;
-      const midX = camera.camX + camera.sinH * midDistance + camera.cosH * midLateral;
-      const midZ = camera.camZ + camera.cosH * midDistance - camera.sinH * midLateral;
+      const midDist = (nearDist + farDist) / 2;
+      const midLat = Math.tan((angle0 + angle1) / 2) * midDist;
+      const midX = cam.camX + cam.sinH * midDist + cam.cosH * midLat;
+      const midZ = cam.camZ + cam.cosH * midDist - cam.sinH * midLat;
 
-      // Rising ground darkens toward forest green so the hills read
-      // as wooded slopes; only the highest far ridges blue off, and
-      // gently, so the patchwork still reads through the distance.
-      const midHeight = groundHeightAt(midX, midZ);
+      // Rising ground darkens toward forest green so the hills
+      // read as wooded slopes; only the highest far ridges blue
+      // off, and gently, so the patchwork still reads through.
+      const midH = groundHeightAt(midX, midZ);
       const baseColour = fieldColourAt(midX, midZ);
       const cellCol = Math.floor(midX / FIELD_CELL);
       const cellRow = Math.floor(midZ / FIELD_CELL);
-      const brightnessJitter = hashCell(cellCol * 3 + 1, cellRow * 5 + 2);
-      let cellColour = blendColours(
+      const jitter = hashCell(cellCol * 3 + 1, cellRow * 5 + 2);
+      let cellColour = mixColours(
         baseColour,
-        brightnessJitter > 0.5 ? '#ffffff' : '#20301a',
-        Math.abs(brightnessJitter - 0.5) * 0.16,
+        jitter > .5 ? '#ffffff' : '#20301a',
+        Math.abs(jitter - .5) * .16,
       );
-      if (midHeight > 16) {
-        cellColour = blendColours(
-          cellColour,
-          '#527a42',
-          clamp((midHeight - 16) / 85, 0, 0.5),
-        );
+      if (midH > 16) {
+        cellColour = mixColours(cellColour, '#527a42', clamp((midH - 16) / 85, 0, .5));
       }
-      if (midHeight > 55 && nearDist > 1400) {
+      if (midH > 55 && nearDist > 1400) {
         const blueAmount =
-          clamp((midHeight - 55) / 70, 0, 0.34) *
-          clamp((nearDist - 1400) / 2600, 0, 1);
-        cellColour = blendColours(cellColour, '#64809f', blueAmount);
+          clamp((midH - 55) / 70, 0, .34) * clamp((nearDist - 1400) / 2600, 0, 1);
+        cellColour = mixColours(cellColour, '#64809f', blueAmount);
       }
 
-      fillQuad(
-        ctx,
-        projectedCorners[0],
-        projectedCorners[1],
-        projectedCorners[2],
-        projectedCorners[3],
-        applyHaze(cellColour, nearDist, hazeColour),
-      );
-      paintFieldDetail(ctx, projectedCorners, cellCol, cellRow, nearDist, baseColour);
+      quad(g, corners[0], corners[1], corners[2], corners[3], hazed(cellColour, nearDist, hazeColour));
+      drawFieldDetail(g, corners, cellCol, cellRow, nearDist, baseColour);
     }
   }
 }
@@ -419,221 +357,161 @@ function paintGround(ctx, camera, flight) {
  * derived from the cell hash, so the valley is identical on every
  * visit.
  */
-function paintFieldDetail(ctx, corners, cellCol, cellRow, nearDist, cellColour) {
+function drawFieldDetail(g, corners, cellCol, cellRow, nearDist, cellColour) {
   if (!corners[0] || !corners[1] || !corners[2] || !corners[3]) return;
   const [nearLeft, nearRight, farRight, farLeft] = corners;
-  const interpolate = (pointA, pointB, amount) => ({
-    x: lerp(pointA.x, pointB.x, amount),
-    y: lerp(pointA.y, pointB.y, amount),
-  });
+  const interp = (a, b, t) => ({ x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t) });
 
   // A pond in the rare wet cell: a soft ellipse of sky-blue water.
   const pondRoll =
-    hashCell(cellCol * 31 + 7, cellRow * 17 + 3) * 0.6 +
-    hashCell(cellCol * 13 + 1, cellRow * 29 + 5) * 0.4;
-  if (nearDist < 1500 && pondRoll > 0.965) {
+    hashCell(cellCol * 31 + 7, cellRow * 17 + 3) * .6 +
+    hashCell(cellCol * 13 + 1, cellRow * 29 + 5) * .4;
+  if (nearDist < 1500 && pondRoll > .965) {
     const pondX = (nearLeft.x + farRight.x) / 2;
     const pondY = (nearLeft.y + farRight.y) / 2;
-    const pondRadiusX = Math.abs(farRight.x - nearLeft.x) * 0.24;
-    const pondRadiusY = Math.max(1.5, Math.abs(farRight.y - nearLeft.y) * 0.24);
-    ctx.fillStyle = '#5ea8dd';
-    ctx.beginPath();
-    ctx.ellipse(pondX, pondY, pondRadiusX, pondRadiusY, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(240,250,255,0.45)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.ellipse(
-      pondX - pondRadiusX * 0.25,
-      pondY - pondRadiusY * 0.3,
-      pondRadiusX * 0.4,
-      pondRadiusY * 0.35,
-      0,
-      0,
-      Math.PI * 2,
-    );
-    ctx.stroke();
+    const pondRx = Math.abs(farRight.x - nearLeft.x) * .24;
+    const pondRy = Math.max(1.5, Math.abs(farRight.y - nearLeft.y) * .24);
+    g.fillStyle = '#5ea8dd';
+    g.beginPath();
+    g.ellipse(pondX, pondY, pondRx, pondRy, 0, 0, Math.PI * 2);
+    g.fill();
+    g.strokeStyle = 'rgba(240,250,255,0.45)';
+    g.lineWidth = 1;
+    g.beginPath();
+    g.ellipse(pondX - pondRx * .25, pondY - pondRy * .3, pondRx * .4, pondRy * .35, 0, 0, Math.PI * 2);
+    g.stroke();
     return;
   }
 
   if (nearDist >= 750) return;
 
   // Crop rows only on ploughed browns and golds, and only a whisper.
-  const isPloughed = ['#d9b45c', '#b98d4f', '#c9bd5f', '#c4a35a'].includes(cellColour);
+  const ploughed = ['#d9b45c', '#b98d4f', '#c9bd5f', '#c4a35a'].includes(cellColour);
   const cropRoll = hashCell(cellCol * 7 + 4, cellRow * 3 + 8);
-  if (isPloughed && cropRoll > 0.45) {
-    ctx.strokeStyle = 'rgba(90,64,30,0.10)';
-    ctx.lineWidth = 1;
-    for (const rowT of [0.3, 0.5, 0.7]) {
-      const nearPoint = interpolate(nearLeft, nearRight, rowT);
-      const farPoint = interpolate(farLeft, farRight, rowT);
-      ctx.beginPath();
-      ctx.moveTo(
-        lerp(nearPoint.x, farPoint.x, 0.18),
-        lerp(nearPoint.y, farPoint.y, 0.18),
-      );
-      ctx.lineTo(
-        lerp(nearPoint.x, farPoint.x, 0.82),
-        lerp(nearPoint.y, farPoint.y, 0.82),
-      );
-      ctx.stroke();
+  if (ploughed && cropRoll > .45) {
+    g.strokeStyle = 'rgba(90,64,30,0.10)';
+    g.lineWidth = 1;
+    for (const rowT of [.3, .5, .7]) {
+      const nearPt = interp(nearLeft, nearRight, rowT);
+      const farPt = interp(farLeft, farRight, rowT);
+      g.beginPath();
+      g.moveTo(lerp(nearPt.x, farPt.x, .18), lerp(nearPt.y, farPt.y, .18));
+      g.lineTo(lerp(nearPt.x, farPt.x, .82), lerp(nearPt.y, farPt.y, .82));
+      g.stroke();
     }
   }
 
   // A hedgerow along the far boundary of some fields: a thick
   // dark-green seam, broken per cell so seams never rule one line
   // across the whole valley.
-  if (hashCell(cellCol + cellRow * 131, cellRow - cellCol * 57) > 0.86) {
-    ctx.strokeStyle = 'rgba(34,66,32,0.5)';
-    ctx.lineWidth = clamp(900 / nearDist, 1.2, 4);
-    ctx.beginPath();
-    ctx.moveTo(lerp(farLeft.x, farRight.x, 0.08), lerp(farLeft.y, farRight.y, 0.08));
-    ctx.lineTo(lerp(farLeft.x, farRight.x, 0.92), lerp(farLeft.y, farRight.y, 0.92));
-    ctx.stroke();
+  if (hashCell(cellCol + cellRow * 131, cellRow - cellCol * 57) > .86) {
+    g.strokeStyle = 'rgba(34,66,32,0.5)';
+    g.lineWidth = clamp(900 / nearDist, 1.2, 4);
+    g.beginPath();
+    g.moveTo(lerp(farLeft.x, farRight.x, .08), lerp(farLeft.y, farRight.y, .08));
+    g.lineTo(lerp(farLeft.x, farRight.x, .92), lerp(farLeft.y, farRight.y, .92));
+    g.stroke();
   }
 
   // Grass speckle on the nearest ground, so a low pass never
   // crosses one flat wash of colour.
   if (nearDist < 300) {
-    ctx.strokeStyle = 'rgba(40,70,30,0.28)';
-    ctx.lineWidth = 1.2;
-    for (let blade = 0; blade < 5; blade += 1) {
-      const acrossU = hashCell(cellCol * 19 + blade, cellRow * 23);
-      const depthV = hashCell(cellCol * 23, cellRow * 19 + blade);
-      const bladeTop = interpolate(
-        interpolate(nearLeft, nearRight, acrossU),
-        interpolate(farLeft, farRight, acrossU),
-        depthV,
-      );
-      ctx.beginPath();
-      ctx.moveTo(bladeTop.x, bladeTop.y);
-      ctx.lineTo(bladeTop.x + 1.5, bladeTop.y - 3.5);
-      ctx.stroke();
+    g.strokeStyle = 'rgba(40,70,30,0.28)';
+    g.lineWidth = 1.2;
+    for (let blade = 0; blade < 5; blade++) {
+      const u = hashCell(cellCol * 19 + blade, cellRow * 23);
+      const v = hashCell(cellCol * 23, cellRow * 19 + blade);
+      const top = interp(interp(nearLeft, nearRight, u), interp(farLeft, farRight, u), v);
+      g.beginPath();
+      g.moveTo(top.x, top.y);
+      g.lineTo(top.x + 1.5, top.y - 3.5);
+      g.stroke();
     }
   }
 
   // The faintest cell seam, nearest ground only.
   if (nearDist < 420) {
-    ctx.strokeStyle = 'rgba(30,50,25,0.05)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(nearLeft.x, nearLeft.y);
-    ctx.lineTo(nearRight.x, nearRight.y);
-    ctx.stroke();
+    g.strokeStyle = 'rgba(30,50,25,0.05)';
+    g.lineWidth = 1;
+    g.beginPath();
+    g.moveTo(nearLeft.x, nearLeft.y);
+    g.lineTo(nearRight.x, nearRight.y);
+    g.stroke();
   }
 }
 
 /** A world-space ribbon (river or road) as projected quads along Z. */
-function paintRibbon(ctx, camera, flight, centreAt, halfWidth, ribbonColour, dashColour) {
-  const hazeColour = flight.mission.sky.horizon;
-  const firstZ = Math.floor((camera.camZ - 200) / 60) * 60;
-  for (let depth = firstZ; depth < camera.camZ + WORLD.viewDistance; depth += 60) {
-    const centreNear = centreAt(depth);
-    const centreFar = centreAt(depth + 60);
-    const segment = [
-      project(
-        camera,
-        centreNear - halfWidth,
-        groundHeightAt(centreNear - halfWidth, depth) + 0.4,
-        depth,
-      ),
-      project(
-        camera,
-        centreNear + halfWidth,
-        groundHeightAt(centreNear + halfWidth, depth) + 0.4,
-        depth,
-      ),
-      project(
-        camera,
-        centreFar + halfWidth,
-        groundHeightAt(centreFar + halfWidth, depth + 60) + 0.4,
-        depth + 60,
-      ),
-      project(
-        camera,
-        centreFar - halfWidth,
-        groundHeightAt(centreFar - halfWidth, depth + 60) + 0.4,
-        depth + 60,
-      ),
+function drawRibbon(g, cam, sim, centreAt, halfWidth, colour, dashColour) {
+  const hazeColour = sim.mission.sky.horizon;
+  const firstZ = Math.floor((cam.camZ - 200) / 60) * 60;
+  for (let depth = firstZ; depth < cam.camZ + WORLD.viewDistance; depth += 60) {
+    const cNear = centreAt(depth);
+    const cFar = centreAt(depth + 60);
+    const seg = [
+      project(cam, cNear - halfWidth, groundHeightAt(cNear - halfWidth, depth) + .4, depth),
+      project(cam, cNear + halfWidth, groundHeightAt(cNear + halfWidth, depth) + .4, depth),
+      project(cam, cFar + halfWidth, groundHeightAt(cFar + halfWidth, depth + 60) + .4, depth + 60),
+      project(cam, cFar - halfWidth, groundHeightAt(cFar - halfWidth, depth + 60) + .4, depth + 60),
     ];
-    if (segment.some((point) => point && point.d > WORLD.viewDistance)) continue;
-    fillQuad(
-      ctx,
-      segment[0],
-      segment[1],
-      segment[2],
-      segment[3],
-      applyHaze(ribbonColour, segment[0] ? segment[0].d : 4000, hazeColour),
-    );
+    if (seg.some((p) => p && p.d > WORLD.viewDistance)) continue;
+    quad(g, seg[0], seg[1], seg[2], seg[3], hazed(colour, seg[0] ? seg[0].d : 4000, hazeColour));
     if (dashColour && Math.floor(depth / 60) % 2 === 0) {
-      const dashA = project(camera, centreNear - 1.1, groundHeightAt(centreNear, depth) + 0.6, depth + 8);
-      const dashB = project(camera, centreNear + 1.1, groundHeightAt(centreNear, depth) + 0.6, depth + 8);
-      const dashC = project(camera, centreFar + 1.1, groundHeightAt(centreFar, depth + 60) + 0.6, depth + 38);
-      const dashD = project(camera, centreFar - 1.1, groundHeightAt(centreFar, depth + 60) + 0.6, depth + 38);
-      fillQuad(ctx, dashA, dashB, dashC, dashD, dashColour);
+      const dA = project(cam, cNear - 1.1, groundHeightAt(cNear, depth) + .6, depth + 8);
+      const dB = project(cam, cNear + 1.1, groundHeightAt(cNear, depth) + .6, depth + 8);
+      const dC = project(cam, cFar + 1.1, groundHeightAt(cFar, depth + 60) + .6, depth + 38);
+      const dD = project(cam, cFar - 1.1, groundHeightAt(cFar, depth + 60) + .6, depth + 38);
+      quad(g, dA, dB, dC, dD, dashColour);
     }
   }
 }
 
 /** Sun glints skating on the river, drifting downstream. */
-function paintRiverSparkle(ctx, camera, flight) {
-  const firstZ = Math.floor((camera.camZ - 100) / 90) * 90;
-  ctx.strokeStyle = 'rgba(235,248,255,0.55)';
-  ctx.lineCap = 'round';
-  for (let depth = firstZ; depth < camera.camZ + 2600; depth += 90) {
+function drawRiverSparkle(g, cam, sim) {
+  const firstZ = Math.floor((cam.camZ - 100) / 90) * 90;
+  g.strokeStyle = 'rgba(235,248,255,0.55)';
+  g.lineCap = 'round';
+  for (let depth = firstZ; depth < cam.camZ + 2600; depth += 90) {
     const phase = hashCell(Math.floor(depth / 90), 41);
-    const glintZ = depth + ((flight.time * 14 + phase * 90) % 90);
-    const glintX =
-      riverCenterAt(glintZ) + (phase - 0.5) * RIVER_HALF_WIDTH * 1.1;
-    const glintStart = project(camera, glintX - 4, groundHeightAt(glintX, glintZ) + 0.8, glintZ);
-    const glintEnd = project(camera, glintX + 4, groundHeightAt(glintX, glintZ) + 0.8, glintZ + 7);
-    if (!glintStart || !glintEnd) continue;
-    ctx.lineWidth = clamp(300 / glintStart.d, 0.8, 2.6);
-    ctx.beginPath();
-    ctx.moveTo(glintStart.x, glintStart.y);
-    ctx.lineTo(glintEnd.x, glintEnd.y);
-    ctx.stroke();
+    const glintZ = depth + ((sim.time * 14 + phase * 90) % 90);
+    const glintX = riverCenterAt(glintZ) + (phase - .5) * RIVER_HALF_WIDTH * 1.1;
+    const start = project(cam, glintX - 4, groundHeightAt(glintX, glintZ) + .8, glintZ);
+    const end = project(cam, glintX + 4, groundHeightAt(glintX, glintZ) + .8, glintZ + 7);
+    if (!start || !end) continue;
+    g.lineWidth = clamp(300 / start.d, .8, 2.6);
+    g.beginPath();
+    g.moveTo(start.x, start.y);
+    g.lineTo(end.x, end.y);
+    g.stroke();
   }
 }
 
 /** Three little cars trundling along the valley road, headlights on. */
-function paintRoadCars(ctx, camera, flight) {
-  const roadCars = [
+function drawRoadCars(g, cam, sim) {
+  const cars = [
     { speed: 11, offset: 300, colour: '#d8574a', lane: 3.4 },
     { speed: -9, offset: 1500, colour: '#e8b13c', lane: -3.4 },
     { speed: 13, offset: 2600, colour: '#eef3f7', lane: 3.4 },
   ];
-  for (const car of roadCars) {
-    const routeSpan = 4600;
-    let carZ = (car.offset + flight.time * car.speed) % routeSpan;
-    if (carZ < 0) carZ += routeSpan;
+  for (const car of cars) {
+    const span = 4600;
+    let carZ = (car.offset + sim.time * car.speed) % span;
+    if (carZ < 0) carZ += span;
     carZ -= 200;
     const carX = roadCenterAt(carZ) + car.lane;
-    const carPoint = project(camera, carX, groundHeightAt(carX, carZ) + 1.6, carZ);
-    if (!carPoint || carPoint.d > 2400) continue;
-    const carScale = clamp(900 / carPoint.d, 1.6, 9);
-    ctx.fillStyle = car.colour;
-    ctx.beginPath();
-    ctx.roundRect(
-      carPoint.x - carScale * 0.55,
-      carPoint.y - carScale * 0.42,
-      carScale * 1.1,
-      carScale * 0.62,
-      carScale * 0.2,
-    );
-    ctx.fill();
-    ctx.fillStyle = 'rgba(30,40,55,0.85)';
-    ctx.fillRect(
-      carPoint.x - carScale * 0.34,
-      carPoint.y - carScale * 0.62,
-      carScale * 0.68,
-      carScale * 0.26,
-    );
-    ctx.fillStyle = 'rgba(255,240,190,0.9)';
-    ctx.beginPath();
-    ctx.arc(carPoint.x - carScale * 0.3, carPoint.y + carScale * 0.08, Math.max(0.7, carScale * 0.11), 0, Math.PI * 2);
-    ctx.arc(carPoint.x + carScale * 0.3, carPoint.y + carScale * 0.08, Math.max(0.7, carScale * 0.11), 0, Math.PI * 2);
-    ctx.fill();
+    const pt = project(cam, carX, groundHeightAt(carX, carZ) + 1.6, carZ);
+    if (!pt || pt.d > 2400) continue;
+    const scale = clamp(900 / pt.d, 1.6, 9);
+    g.fillStyle = car.colour;
+    g.beginPath();
+    g.roundRect(pt.x - scale * .55, pt.y - scale * .42, scale * 1.1, scale * .62, scale * .2);
+    g.fill();
+    g.fillStyle = 'rgba(30,40,55,0.85)';
+    g.fillRect(pt.x - scale * .34, pt.y - scale * .62, scale * .68, scale * .26);
+    g.fillStyle = 'rgba(255,240,190,0.9)';
+    g.beginPath();
+    g.arc(pt.x - scale * .3, pt.y + scale * .08, Math.max(.7, scale * .11), 0, Math.PI * 2);
+    g.arc(pt.x + scale * .3, pt.y + scale * .08, Math.max(.7, scale * .11), 0, Math.PI * 2);
+    g.fill();
   }
 }
 
@@ -641,97 +519,81 @@ function paintRoadCars(ctx, camera, flight) {
  * The runway strip: threshold keys, touchdown bars, numerals,
  * PAPI lights and the edge lights down both sides.
  */
-function paintRunway(ctx, camera, flight) {
+function drawRunway(g, cam, sim) {
   const strip = WORLD.runway;
-  const westEdge = strip.x - strip.width / 2;
-  const eastEdge = strip.x + strip.width / 2;
-  const thresholdZ = strip.z;
-  const farEndZ = strip.z + strip.length;
-  const stripPoint = (x, z, lift = 0.5) =>
-    project(camera, x, groundHeightAt(x, z) + lift, z);
+  const west = strip.x - strip.width / 2;
+  const east = strip.x + strip.width / 2;
+  const thrZ = strip.z;
+  const farZ = strip.z + strip.length;
+  const pt = (x, z, lift = .5) => project(cam, x, groundHeightAt(x, z) + lift, z);
 
-  fillQuad(
-    ctx,
-    stripPoint(westEdge, thresholdZ),
-    stripPoint(eastEdge, thresholdZ),
-    stripPoint(eastEdge, farEndZ),
-    stripPoint(westEdge, farEndZ),
-    '#3c4148',
-  );
+  quad(g, pt(west, thrZ), pt(east, thrZ), pt(east, farZ), pt(west, farZ), '#3c4148');
 
   // Threshold piano keys.
-  for (let keyIdx = 0; keyIdx < 6; keyIdx += 1) {
-    const keyWest = westEdge + 3 + keyIdx * ((strip.width - 6) / 6);
+  for (let k = 0; k < 6; k++) {
+    const keyWest = west + 3 + k * ((strip.width - 6) / 6);
     const keyEast = keyWest + (strip.width - 6) / 12;
-    fillQuad(
-      ctx,
-      stripPoint(keyWest, thresholdZ + 4, 0.7),
-      stripPoint(keyEast, thresholdZ + 4, 0.7),
-      stripPoint(keyEast, thresholdZ + 26, 0.7),
-      stripPoint(keyWest, thresholdZ + 26, 0.7),
+    quad(
+      g,
+      pt(keyWest, thrZ + 4, .7), pt(keyEast, thrZ + 4, .7),
+      pt(keyEast, thrZ + 26, .7), pt(keyWest, thrZ + 26, .7),
       '#e8ecf0',
     );
   }
 
   // Runway numerals just past the threshold, squashed by perspective.
-  const numeralCentre = stripPoint(strip.x, thresholdZ + 76, 0.7);
-  if (numeralCentre && numeralCentre.d < 1200) {
-    const numeralSize = clamp((30 / numeralCentre.d) * camera.focal, 4, 56);
-    ctx.save();
-    ctx.translate(numeralCentre.x, numeralCentre.y);
-    ctx.scale(1, 0.5);
-    ctx.fillStyle = 'rgba(232,236,240,0.92)';
-    ctx.font = `800 ${numeralSize}px system-ui, sans-serif`;
-    ctx.textAlign = 'center';
-    ctx.fillText('3 6', 0, numeralSize * 0.34);
-    ctx.restore();
+  const numCentre = pt(strip.x, thrZ + 76, .7);
+  if (numCentre && numCentre.d < 1200) {
+    const numSize = clamp((30 / numCentre.d) * cam.focal, 4, 56);
+    g.save();
+    g.translate(numCentre.x, numCentre.y);
+    g.scale(1, .5);
+    g.fillStyle = 'rgba(232,236,240,0.92)';
+    g.font = `800 ${numSize}px system-ui, sans-serif`;
+    g.textAlign = 'center';
+    g.fillText('3 6', 0, numSize * .34);
+    g.restore();
   }
 
   // Touchdown-zone bars: three pairs either side of the centreline.
-  for (const barZ of [thresholdZ + 96, thresholdZ + 140, thresholdZ + 184]) {
-    fillQuad(
-      ctx,
-      stripPoint(strip.x - 12, barZ, 0.7),
-      stripPoint(strip.x - 4, barZ, 0.7),
-      stripPoint(strip.x - 4, barZ + 22, 0.7),
-      stripPoint(strip.x - 12, barZ + 22, 0.7),
+  for (const barZ of [thrZ + 96, thrZ + 140, thrZ + 184]) {
+    quad(
+      g,
+      pt(strip.x - 12, barZ, .7), pt(strip.x - 4, barZ, .7),
+      pt(strip.x - 4, barZ + 22, .7), pt(strip.x - 12, barZ + 22, .7),
       '#e8ecf0',
     );
-    fillQuad(
-      ctx,
-      stripPoint(strip.x + 4, barZ, 0.7),
-      stripPoint(strip.x + 12, barZ, 0.7),
-      stripPoint(strip.x + 12, barZ + 22, 0.7),
-      stripPoint(strip.x + 4, barZ + 22, 0.7),
+    quad(
+      g,
+      pt(strip.x + 4, barZ, .7), pt(strip.x + 12, barZ, .7),
+      pt(strip.x + 12, barZ + 22, .7), pt(strip.x + 4, barZ + 22, .7),
       '#e8ecf0',
     );
   }
 
   // Centreline dashes.
-  for (let dashZ = thresholdZ + 44; dashZ < farEndZ - 30; dashZ += 46) {
-    fillQuad(
-      ctx,
-      stripPoint(strip.x - 1, dashZ, 0.7),
-      stripPoint(strip.x + 1, dashZ, 0.7),
-      stripPoint(strip.x + 1, dashZ + 24, 0.7),
-      stripPoint(strip.x - 1, dashZ + 24, 0.7),
+  for (let dashZ = thrZ + 44; dashZ < farZ - 30; dashZ += 46) {
+    quad(
+      g,
+      pt(strip.x - 1, dashZ, .7), pt(strip.x + 1, dashZ, .7),
+      pt(strip.x + 1, dashZ + 24, .7), pt(strip.x - 1, dashZ + 24, .7),
       '#e8ecf0',
     );
   }
 
-  paintPapiLights(ctx, camera, flight, stripPoint);
+  drawPapiLights(g, cam, sim, pt);
 
   // Edge lights: warm dots down both sides, brighter on final.
-  const onFinal = flight.ringIndex >= flight.rings.length;
-  for (let lightZ = thresholdZ; lightZ <= farEndZ; lightZ += 52) {
-    for (const lightX of [westEdge - 2, eastEdge + 2]) {
-      const lightPoint = stripPoint(lightX, lightZ, 1);
-      if (!lightPoint) continue;
-      const lightSize = clamp(160 / lightPoint.d, 1, 5);
-      ctx.fillStyle = onFinal ? '#ffd98a' : '#cfe6ff';
-      ctx.beginPath();
-      ctx.arc(lightPoint.x, lightPoint.y, lightSize, 0, Math.PI * 2);
-      ctx.fill();
+  const onFinal = sim.ringIndex >= sim.rings.length;
+  for (let lightZ = thrZ; lightZ <= farZ; lightZ += 52) {
+    for (const lightX of [west - 2, east + 2]) {
+      const lp = pt(lightX, lightZ, 1);
+      if (!lp) continue;
+      const size = clamp(160 / lp.d, 1, 5);
+      g.fillStyle = onFinal ? '#ffd98a' : '#cfe6ff';
+      g.beginPath();
+      g.arc(lp.x, lp.y, size, 0, Math.PI * 2);
+      g.fill();
     }
   }
 }
@@ -741,367 +603,297 @@ function paintRunway(ctx, camera, flight) {
  * red with the pilot's glidepath angle, so two-and-two means on
  * the slope — the language every real runway speaks.
  */
-function paintPapiLights(ctx, camera, flight, stripPoint) {
+function drawPapiLights(g, cam, sim, pt) {
   const strip = WORLD.runway;
-  const aimingPoint = { x: strip.x, z: strip.z + 60 };
-  const distanceToThreshold = Math.hypot(
-    flight.x - aimingPoint.x,
-    flight.z - aimingPoint.z,
-  );
+  const aim = { x: strip.x, z: strip.z + 60 };
+  const distToAim = Math.hypot(sim.x - aim.x, sim.z - aim.z);
   const glideAngle =
-    (Math.atan2(
-      flight.alt - groundHeightAt(aimingPoint.x, aimingPoint.z),
-      Math.max(30, distanceToThreshold),
-    ) *
-      180) /
-    Math.PI;
+    (Math.atan2(sim.alt - groundHeightAt(aim.x, aim.z), Math.max(30, distToAim)) * 180) / Math.PI;
   const flipAngles = [2.5, 2.83, 3.17, 3.5];
 
-  for (let boxIdx = 0; boxIdx < 4; boxIdx += 1) {
-    const boxPoint = stripPoint(
-      strip.x - strip.width / 2 - 9 - boxIdx * 5.5,
-      strip.z + 60,
-      1.4,
-    );
-    if (!boxPoint) continue;
-    const boxScale = clamp(700 / boxPoint.d, 1.6, 7);
-    ctx.fillStyle = '#20262e';
-    ctx.fillRect(
-      boxPoint.x - boxScale * 0.7,
-      boxPoint.y - boxScale * 0.45,
-      boxScale * 1.4,
-      boxScale * 0.9,
-    );
-    ctx.save();
-    ctx.shadowBlur = boxScale * 1.6;
-    const showsWhite = glideAngle >= flipAngles[boxIdx];
-    ctx.shadowColor = showsWhite ? '#ffffff' : '#ff4b3e';
-    ctx.fillStyle = showsWhite ? '#ffffff' : '#ff4b3e';
-    ctx.beginPath();
-    ctx.arc(boxPoint.x, boxPoint.y, boxScale * 0.42, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
+  for (let i = 0; i < 4; i++) {
+    const bp = pt(strip.x - strip.width / 2 - 9 - i * 5.5, strip.z + 60, 1.4);
+    if (!bp) continue;
+    const scale = clamp(700 / bp.d, 1.6, 7);
+    g.fillStyle = '#20262e';
+    g.fillRect(bp.x - scale * .7, bp.y - scale * .45, scale * 1.4, scale * .9);
+    g.save();
+    g.shadowBlur = scale * 1.6;
+    const white = glideAngle >= flipAngles[i];
+    g.shadowColor = white ? '#ffffff' : '#ff4b3e';
+    g.fillStyle = white ? '#ffffff' : '#ff4b3e';
+    g.beginPath();
+    g.arc(bp.x, bp.y, scale * .42, 0, Math.PI * 2);
+    g.fill();
+    g.restore();
   }
 }
 
 /** The town: shaded boxes with lit windows, farthest first. */
-function paintTown(ctx, camera, flight) {
-  const byDistance = [...flight.town].sort((buildingA, buildingB) => {
-    const distA = Math.hypot(buildingA.x - camera.camX, buildingA.z - camera.camZ);
-    const distB = Math.hypot(buildingB.x - camera.camX, buildingB.z - camera.camZ);
+function drawTown(g, cam, sim) {
+  const sorted = [...sim.town].sort((a, b) => {
+    const distA = Math.hypot(a.x - cam.camX, a.z - cam.camZ);
+    const distB = Math.hypot(b.x - cam.camX, b.z - cam.camZ);
     return distB - distA;
   });
 
-  for (const building of byDistance) {
-    const baseHeight = groundHeightAt(building.x, building.z);
-    const westX = building.x - building.w / 2;
-    const eastX = building.x + building.w / 2;
-    const southZ = building.z - building.d / 2;
-    const northZ = building.z + building.d / 2;
-    const roofHeight = baseHeight + building.h;
-    const corners = {
-      sw: project(camera, westX, baseHeight, southZ),
-      se: project(camera, eastX, baseHeight, southZ),
-      ne: project(camera, eastX, baseHeight, northZ),
-      nw: project(camera, westX, baseHeight, northZ),
-      tsw: project(camera, westX, roofHeight, southZ),
-      tse: project(camera, eastX, roofHeight, southZ),
-      tne: project(camera, eastX, roofHeight, northZ),
-      tnw: project(camera, westX, roofHeight, northZ),
+  for (const b of sorted) {
+    const baseH = groundHeightAt(b.x, b.z);
+    const westX = b.x - b.w / 2;
+    const eastX = b.x + b.w / 2;
+    const southZ = b.z - b.d / 2;
+    const northZ = b.z + b.d / 2;
+    const roofH = baseH + b.h;
+    const c = {
+      sw: project(cam, westX, baseH, southZ),
+      se: project(cam, eastX, baseH, southZ),
+      ne: project(cam, eastX, baseH, northZ),
+      nw: project(cam, westX, baseH, northZ),
+      tsw: project(cam, westX, roofH, southZ),
+      tse: project(cam, eastX, roofH, southZ),
+      tne: project(cam, eastX, roofH, northZ),
+      tnw: project(cam, westX, roofH, northZ),
     };
-    if (!corners.sw || !corners.se || !corners.ne || !corners.nw) continue;
+    if (!c.sw || !c.se || !c.ne || !c.nw) continue;
 
-    const skyWarmth = flight.mission.sky.warm;
-    const sunlitWall = `rgb(${Math.round(lerp(196, 226, building.tint))},${Math.round(lerp(182, 198, building.tint))},${Math.round(lerp(164, 168, building.tint))})`;
-    const shadedWall = `rgb(${Math.round(lerp(138, 168, building.tint))},${Math.round(lerp(128, 142, building.tint))},${Math.round(lerp(118, 122, building.tint))})`;
-    const roofColour = building.tint > 0.5 ? '#9c5a44' : '#5d6d7c';
+    const warmth = sim.mission.sky.warm;
+    const sunlitWall = `rgb(${Math.round(lerp(196, 226, b.tint))},${Math.round(lerp(182, 198, b.tint))},${Math.round(lerp(164, 168, b.tint))})`;
+    const shadedWall = `rgb(${Math.round(lerp(138, 168, b.tint))},${Math.round(lerp(128, 142, b.tint))},${Math.round(lerp(118, 122, b.tint))})`;
+    const roofColour = b.tint > .5 ? '#9c5a44' : '#5d6d7c';
 
     // A ground shadow so the box sits on the fields, not above them.
-    fillQuad(
-      ctx,
-      project(camera, westX - 3, baseHeight + 0.3, southZ - 3),
-      project(camera, eastX + 7, baseHeight + 0.3, southZ - 3),
-      project(camera, eastX + 7, baseHeight + 0.3, northZ + 7),
-      project(camera, westX - 3, baseHeight + 0.3, northZ + 7),
+    quad(
+      g,
+      project(cam, westX - 3, baseH + .3, southZ - 3),
+      project(cam, eastX + 7, baseH + .3, southZ - 3),
+      project(cam, eastX + 7, baseH + .3, northZ + 7),
+      project(cam, westX - 3, baseH + .3, northZ + 7),
       'rgba(40,60,35,0.35)',
     );
 
     // South face toward the approaching pilot, plus the side face.
-    fillQuad(ctx, corners.sw, corners.se, corners.tse, corners.tsw, sunlitWall);
-    if (camera.camX < building.x) {
-      fillQuad(ctx, corners.sw, corners.nw, corners.tnw, corners.tsw, shadedWall);
-    } else {
-      fillQuad(ctx, corners.se, corners.ne, corners.tne, corners.tse, shadedWall);
-    }
-    fillQuad(ctx, corners.tsw, corners.tse, corners.tne, corners.tnw, roofColour);
+    quad(g, c.sw, c.se, c.tse, c.tsw, sunlitWall);
+    if (cam.camX < b.x) quad(g, c.sw, c.nw, c.tnw, c.tsw, shadedWall);
+    else quad(g, c.se, c.ne, c.tne, c.tse, shadedWall);
+    quad(g, c.tsw, c.tse, c.tne, c.tnw, roofColour);
 
     // Windows across the south face.
-    const windowRows = Math.max(1, Math.floor(building.h / 11));
-    const windowCols = Math.max(1, Math.floor(building.w / 10));
-    ctx.fillStyle =
-      skyWarmth > 0.4 ? 'rgba(255,214,130,0.95)' : 'rgba(190,225,245,0.85)';
-    for (let rowIdx = 0; rowIdx < windowRows; rowIdx += 1) {
-      for (let colIdx = 0; colIdx < windowCols; colIdx += 1) {
-        const litRoll = hashCell(
-          Math.round(building.x) + colIdx * 3,
-          Math.round(building.z) + rowIdx * 7,
-        );
-        if (litRoll < 0.45) continue;
-        const acrossFrac = (colIdx + 0.5) / windowCols;
-        const upFrac = (rowIdx + 0.5) / windowRows;
-        const windowX = lerp(corners.sw.x, corners.se.x, acrossFrac);
-        const windowY = lerp(
-          lerp(corners.sw.y, corners.se.y, acrossFrac),
-          lerp(corners.tsw.y, corners.tse.y, acrossFrac),
-          upFrac,
-        );
-        const windowSize = clamp(220 / corners.sw.d, 0.6, 3.4);
-        ctx.fillRect(
-          windowX - windowSize / 2,
-          windowY - windowSize / 2,
-          windowSize,
-          windowSize * 1.3,
-        );
+    const rows = Math.max(1, Math.floor(b.h / 11));
+    const cols = Math.max(1, Math.floor(b.w / 10));
+    g.fillStyle = warmth > .4 ? 'rgba(255,214,130,0.95)' : 'rgba(190,225,245,0.85)';
+    for (let row = 0; row < rows; row++) {
+      for (let col = 0; col < cols; col++) {
+        const litRoll = hashCell(Math.round(b.x) + col * 3, Math.round(b.z) + row * 7);
+        if (litRoll < .45) continue;
+        const across = (col + .5) / cols;
+        const up = (row + .5) / rows;
+        const winX = lerp(c.sw.x, c.se.x, across);
+        const winY = lerp(lerp(c.sw.y, c.se.y, across), lerp(c.tsw.y, c.tse.y, across), up);
+        const winSize = clamp(220 / c.sw.d, .6, 3.4);
+        g.fillRect(winX - winSize / 2, winY - winSize / 2, winSize, winSize * 1.3);
       }
     }
   }
 }
 
 /** Trees near the flight path: pines and round oaks, farthest first. */
-function paintTrees(ctx, camera, flight) {
-  const nearbyTrees = flight.trees
+function drawTrees(g, cam, sim) {
+  const nearby = sim.trees
     .map((tree) => ({
       tree,
-      distance: Math.hypot(tree.x - camera.camX, tree.z - camera.camZ),
+      distance: Math.hypot(tree.x - cam.camX, tree.z - cam.camZ),
     }))
     .filter(({ distance }) => distance < 1900)
-    .sort((entryA, entryB) => entryB.distance - entryA.distance);
+    .sort((a, b) => b.distance - a.distance);
 
-  for (const { tree } of nearbyTrees) {
-    const baseHeight = groundHeightAt(tree.x, tree.z);
-    const footPoint = project(camera, tree.x, baseHeight, tree.z);
-    const topPoint = project(camera, tree.x, baseHeight + tree.size, tree.z);
-    if (!footPoint || !topPoint) continue;
-    const heightPx = footPoint.y - topPoint.y;
-    if (heightPx < 2.5) continue;
-    const widthPx = heightPx * 0.34;
+  for (const { tree } of nearby) {
+    const baseH = groundHeightAt(tree.x, tree.z);
+    const foot = project(cam, tree.x, baseH, tree.z);
+    const top = project(cam, tree.x, baseH + tree.size, tree.z);
+    if (!foot || !top) continue;
+    const hPx = foot.y - top.y;
+    if (hPx < 2.5) continue;
+    const wPx = hPx * .34;
 
     // A soft shadow pool east of the trunk, so the tree stands in sun.
-    ctx.fillStyle = 'rgba(34,54,28,0.30)';
-    ctx.beginPath();
-    ctx.ellipse(
-      footPoint.x + widthPx * 0.35,
-      footPoint.y + 1,
-      widthPx * 1.05,
-      Math.max(1, heightPx * 0.07),
-      0,
-      0,
-      Math.PI * 2,
-    );
-    ctx.fill();
+    g.fillStyle = 'rgba(34,54,28,0.30)';
+    g.beginPath();
+    g.ellipse(foot.x + wPx * .35, foot.y + 1, wPx * 1.05, Math.max(1, hPx * .07), 0, 0, Math.PI * 2);
+    g.fill();
 
-    ctx.fillStyle = '#5d4630';
-    ctx.fillRect(
-      footPoint.x - Math.max(0.6, widthPx * 0.07),
-      footPoint.y - heightPx * 0.16,
-      Math.max(1.2, widthPx * 0.14),
-      heightPx * 0.16,
+    g.fillStyle = '#5d4630';
+    g.fillRect(
+      foot.x - Math.max(.6, wPx * .07), foot.y - hPx * .16,
+      Math.max(1.2, wPx * .14), hPx * .16,
     );
 
-    const foliage = tree.tint > 0.5 ? '#3d6b33' : '#2f5c2e';
+    const foliage = tree.tint > .5 ? '#3d6b33' : '#2f5c2e';
     if (tree.oak) {
       // Round canopy: three overlapping crowns, lit on top.
-      ctx.fillStyle = foliage;
-      ctx.beginPath();
-      ctx.arc(footPoint.x, footPoint.y - heightPx * 0.52, widthPx * 1.02, 0, Math.PI * 2);
-      ctx.arc(footPoint.x - widthPx * 0.55, footPoint.y - heightPx * 0.4, widthPx * 0.66, 0, Math.PI * 2);
-      ctx.arc(footPoint.x + widthPx * 0.55, footPoint.y - heightPx * 0.4, widthPx * 0.66, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = 'rgba(190,230,150,0.24)';
-      ctx.beginPath();
-      ctx.arc(footPoint.x - widthPx * 0.2, footPoint.y - heightPx * 0.66, widthPx * 0.5, 0, Math.PI * 2);
-      ctx.fill();
+      g.fillStyle = foliage;
+      g.beginPath();
+      g.arc(foot.x, foot.y - hPx * .52, wPx * 1.02, 0, Math.PI * 2);
+      g.arc(foot.x - wPx * .55, foot.y - hPx * .4, wPx * .66, 0, Math.PI * 2);
+      g.arc(foot.x + wPx * .55, foot.y - hPx * .4, wPx * .66, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = 'rgba(190,230,150,0.24)';
+      g.beginPath();
+      g.arc(foot.x - wPx * .2, foot.y - hPx * .66, wPx * .5, 0, Math.PI * 2);
+      g.fill();
       continue;
     }
 
-    ctx.fillStyle = foliage;
-    ctx.beginPath();
-    ctx.moveTo(footPoint.x - widthPx, footPoint.y - heightPx * 0.12);
-    ctx.lineTo(footPoint.x, footPoint.y - heightPx * 0.62);
-    ctx.lineTo(footPoint.x + widthPx, footPoint.y - heightPx * 0.12);
-    ctx.closePath();
-    ctx.fill();
-    ctx.beginPath();
-    ctx.moveTo(footPoint.x - widthPx * 0.68, footPoint.y - heightPx * 0.48);
-    ctx.lineTo(footPoint.x, topPoint.y);
-    ctx.lineTo(footPoint.x + widthPx * 0.68, footPoint.y - heightPx * 0.48);
-    ctx.closePath();
-    ctx.fill();
+    g.fillStyle = foliage;
+    g.beginPath();
+    g.moveTo(foot.x - wPx, foot.y - hPx * .12);
+    g.lineTo(foot.x, foot.y - hPx * .62);
+    g.lineTo(foot.x + wPx, foot.y - hPx * .12);
+    g.closePath();
+    g.fill();
+    g.beginPath();
+    g.moveTo(foot.x - wPx * .68, foot.y - hPx * .48);
+    g.lineTo(foot.x, top.y);
+    g.lineTo(foot.x + wPx * .68, foot.y - hPx * .48);
+    g.closePath();
+    g.fill();
   }
 }
 
 /** Farmsteads: red barn with white gable, a silo, hay bales on the apron. */
-function paintFarms(ctx, camera, flight) {
-  const byDistance = [...flight.farms].sort(
-    (farmA, farmB) =>
-      Math.hypot(farmB.x - camera.camX, farmB.z - camera.camZ) -
-      Math.hypot(farmA.x - camera.camX, farmA.z - camera.camZ),
+function drawFarms(g, cam, sim) {
+  const sorted = [...sim.farms].sort(
+    (a, b) =>
+      Math.hypot(b.x - cam.camX, b.z - cam.camZ) -
+      Math.hypot(a.x - cam.camX, a.z - cam.camZ),
   );
 
-  for (const farm of byDistance) {
-    const baseHeight = groundHeightAt(farm.x, farm.z);
-    const cosAngle = Math.cos(farm.angle);
-    const sinAngle = Math.sin(farm.angle);
-    const localPoint = (localX, localZ, lift = 0) =>
-      project(
-        camera,
-        farm.x + localX * cosAngle - localZ * sinAngle,
-        baseHeight + lift,
-        farm.z + localX * sinAngle + localZ * cosAngle,
-      );
-    const centrePoint = localPoint(0, 0);
-    if (!centrePoint || centrePoint.d > 3200) continue;
+  for (const farm of sorted) {
+    const baseH = groundHeightAt(farm.x, farm.z);
+    const cosA = Math.cos(farm.angle);
+    const sinA = Math.sin(farm.angle);
+    const lp = (lx, lz, lift = 0) =>
+      project(cam, farm.x + lx * cosA - lz * sinA, baseH + lift, farm.z + lx * sinA + lz * cosA);
+    const centre = lp(0, 0);
+    if (!centre || centre.d > 3200) continue;
 
     // Dirt apron under the buildings.
-    fillQuad(
-      ctx,
-      localPoint(-26, -20, 0.3),
-      localPoint(30, -20, 0.3),
-      localPoint(30, 22, 0.3),
-      localPoint(-26, 22, 0.3),
-      'rgba(176,150,104,0.55)',
-    );
+    quad(g, lp(-26, -20, .3), lp(30, -20, .3), lp(30, 22, .3), lp(-26, 22, .3), 'rgba(176,150,104,0.55)');
 
     // Barn: red walls, pale gabled roof, dark door.
-    const barnHalfW = 13;
-    const barnHalfD = 9;
-    const barnHeight = 7;
-    const sw = localPoint(-barnHalfW, -barnHalfD);
-    const se = localPoint(barnHalfW, -barnHalfD);
-    const ne = localPoint(barnHalfW, barnHalfD);
-    const nw = localPoint(-barnHalfW, barnHalfD);
-    const tsw = localPoint(-barnHalfW, -barnHalfD, barnHeight);
-    const tse = localPoint(barnHalfW, -barnHalfD, barnHeight);
-    const tne = localPoint(barnHalfW, barnHalfD, barnHeight);
-    const tnw = localPoint(-barnHalfW, barnHalfD, barnHeight);
-    const ridgeSouth = localPoint(0, -barnHalfD, barnHeight + 4);
-    const ridgeNorth = localPoint(0, barnHalfD, barnHeight + 4);
-    if (sw && se && ne && nw && tsw && tse && tne && tnw && ridgeSouth && ridgeNorth) {
-      fillQuad(ctx, sw, se, tse, tsw, '#b23a2c');
-      fillQuad(ctx, se, ne, tne, tse, '#93301f');
-      fillQuad(ctx, tsw, ridgeSouth, ridgeNorth, tnw, '#e8e2d4');
-      fillQuad(ctx, ridgeSouth, tse, tne, ridgeNorth, '#cfc6b2');
-      ctx.fillStyle = '#5e2418';
-      const doorWidth = (se.x - sw.x) * 0.3;
-      const doorHeight = (sw.y - tsw.y) * 0.66;
-      ctx.fillRect(sw.x + (se.x - sw.x) * 0.35, sw.y - doorHeight, doorWidth, doorHeight);
+    const halfW = 13;
+    const halfD = 9;
+    const barnH = 7;
+    const sw = lp(-halfW, -halfD);
+    const se = lp(halfW, -halfD);
+    const ne = lp(halfW, halfD);
+    const nw = lp(-halfW, halfD);
+    const tsw = lp(-halfW, -halfD, barnH);
+    const tse = lp(halfW, -halfD, barnH);
+    const tne = lp(halfW, halfD, barnH);
+    const tnw = lp(-halfW, halfD, barnH);
+    const ridgeS = lp(0, -halfD, barnH + 4);
+    const ridgeN = lp(0, halfD, barnH + 4);
+    if (sw && se && ne && nw && tsw && tse && tne && tnw && ridgeS && ridgeN) {
+      quad(g, sw, se, tse, tsw, '#b23a2c');
+      quad(g, se, ne, tne, tse, '#93301f');
+      quad(g, tsw, ridgeS, ridgeN, tnw, '#e8e2d4');
+      quad(g, ridgeS, tse, tne, ridgeN, '#cfc6b2');
+      g.fillStyle = '#5e2418';
+      const doorW = (se.x - sw.x) * .3;
+      const doorH = (sw.y - tsw.y) * .66;
+      g.fillRect(sw.x + (se.x - sw.x) * .35, sw.y - doorH, doorW, doorH);
     }
 
     // Silo: a pale cylinder with a domed cap beside the barn.
-    const siloFoot = localPoint(barnHalfW + 8, -4);
-    const siloTop = localPoint(barnHalfW + 8, -4, 15);
+    const siloFoot = lp(halfW + 8, -4);
+    const siloTop = lp(halfW + 8, -4, 15);
     if (siloFoot && siloTop) {
-      const siloWidth = clamp(500 / siloFoot.d, 1.5, 10);
-      ctx.fillStyle = '#c8ccd2';
-      ctx.fillRect(
-        siloFoot.x - siloWidth / 2,
-        siloTop.y,
-        siloWidth,
-        siloFoot.y - siloTop.y,
-      );
-      ctx.fillStyle = '#9aa1a9';
-      ctx.beginPath();
-      ctx.arc(siloTop.x, siloTop.y, siloWidth / 2, Math.PI, 0);
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(90,100,112,0.5)';
-      ctx.lineWidth = 1;
-      for (let band = 1; band < 4; band += 1) {
+      const siloW = clamp(500 / siloFoot.d, 1.5, 10);
+      g.fillStyle = '#c8ccd2';
+      g.fillRect(siloFoot.x - siloW / 2, siloTop.y, siloW, siloFoot.y - siloTop.y);
+      g.fillStyle = '#9aa1a9';
+      g.beginPath();
+      g.arc(siloTop.x, siloTop.y, siloW / 2, Math.PI, 0);
+      g.fill();
+      g.strokeStyle = 'rgba(90,100,112,0.5)';
+      g.lineWidth = 1;
+      for (let band = 1; band < 4; band++) {
         const bandY = lerp(siloTop.y, siloFoot.y, band / 4);
-        ctx.beginPath();
-        ctx.moveTo(siloFoot.x - siloWidth / 2, bandY);
-        ctx.lineTo(siloFoot.x + siloWidth / 2, bandY);
-        ctx.stroke();
+        g.beginPath();
+        g.moveTo(siloFoot.x - siloW / 2, bandY);
+        g.lineTo(siloFoot.x + siloW / 2, bandY);
+        g.stroke();
       }
     }
 
     // Hay bales: golden rounds scattered on the apron.
-    ctx.fillStyle = '#d9b45c';
-    for (const [baleX, baleZ] of [[-18, 10], [-8, 16], [16, 14]]) {
-      const balePoint = localPoint(baleX, baleZ, 1.2);
-      if (!balePoint) continue;
-      const baleRadius = clamp(260 / balePoint.d, 0.8, 4.5);
-      ctx.beginPath();
-      ctx.arc(balePoint.x, balePoint.y, baleRadius, 0, Math.PI * 2);
-      ctx.fill();
+    g.fillStyle = '#d9b45c';
+    for (const [bx, bz] of [[-18, 10], [-8, 16], [16, 14]]) {
+      const bp = lp(bx, bz, 1.2);
+      if (!bp) continue;
+      const baleR = clamp(260 / bp.d, .8, 4.5);
+      g.beginPath();
+      g.arc(bp.x, bp.y, baleR, 0, Math.PI * 2);
+      g.fill();
     }
   }
 }
 
 /** Wind turbines on the shoulders: white towers, blades turning. */
-function paintTurbines(ctx, camera, flight) {
-  for (const turbine of flight.turbines) {
-    const baseHeight = groundHeightAt(turbine.x, turbine.z);
-    const footPoint = project(camera, turbine.x, baseHeight, turbine.z);
-    const hubPoint = project(camera, turbine.x, baseHeight + 46, turbine.z);
-    if (!footPoint || !hubPoint || footPoint.d > 5200) continue;
+function drawTurbines(g, cam, sim) {
+  for (const turbine of sim.turbines) {
+    const baseH = groundHeightAt(turbine.x, turbine.z);
+    const foot = project(cam, turbine.x, baseH, turbine.z);
+    const hub = project(cam, turbine.x, baseH + 46, turbine.z);
+    if (!foot || !hub || foot.d > 5200) continue;
 
-    ctx.strokeStyle = 'rgba(240,246,250,0.95)';
-    ctx.lineWidth = clamp(900 / footPoint.d, 1.2, 4.5);
-    ctx.beginPath();
-    ctx.moveTo(footPoint.x, footPoint.y);
-    ctx.lineTo(hubPoint.x, hubPoint.y);
-    ctx.stroke();
+    g.strokeStyle = 'rgba(240,246,250,0.95)';
+    g.lineWidth = clamp(900 / foot.d, 1.2, 4.5);
+    g.beginPath();
+    g.moveTo(foot.x, foot.y);
+    g.lineTo(hub.x, hub.y);
+    g.stroke();
 
-    const bladeLength = clamp((21 / footPoint.d) * camera.focal, 4, 60);
-    const rotorAngle = turbine.phase + flight.time * 0.9;
-    ctx.lineWidth = clamp(500 / footPoint.d, 1, 3);
-    for (let bladeIdx = 0; bladeIdx < 3; bladeIdx += 1) {
-      const bladeAngle = rotorAngle + bladeIdx * ((Math.PI * 2) / 3);
-      ctx.beginPath();
-      ctx.moveTo(hubPoint.x, hubPoint.y);
-      ctx.lineTo(
-        hubPoint.x + Math.cos(bladeAngle) * bladeLength,
-        hubPoint.y + Math.sin(bladeAngle) * bladeLength,
-      );
-      ctx.stroke();
+    const bladeLen = clamp((21 / foot.d) * cam.focal, 4, 60);
+    const rotor = turbine.phase + sim.time * .9;
+    g.lineWidth = clamp(500 / foot.d, 1, 3);
+    for (let i = 0; i < 3; i++) {
+      const bladeAngle = rotor + i * ((Math.PI * 2) / 3);
+      g.beginPath();
+      g.moveTo(hub.x, hub.y);
+      g.lineTo(hub.x + Math.cos(bladeAngle) * bladeLen, hub.y + Math.sin(bladeAngle) * bladeLen);
+      g.stroke();
     }
-    ctx.fillStyle = '#f4f8fb';
-    ctx.beginPath();
-    ctx.arc(hubPoint.x, hubPoint.y, Math.max(1.2, bladeLength * 0.07), 0, Math.PI * 2);
-    ctx.fill();
+    g.fillStyle = '#f4f8fb';
+    g.beginPath();
+    g.arc(hub.x, hub.y, Math.max(1.2, bladeLen * .07), 0, Math.PI * 2);
+    g.fill();
   }
 }
 
 /** Cloud shadows: soft dark pools sliding over the fields. */
-function paintCloudShadows(ctx, camera, flight) {
-  for (const cloud of flight.clouds) {
-    const drift = (flight.time * 3.2) % 4000;
+function drawCloudShadows(g, cam, sim) {
+  for (const cloud of sim.clouds) {
+    const drift = (sim.time * 3.2) % 4000;
     // Shadows fall a little east of their cloud.
-    const shadowX = cloud.x + drift * 0.14 + 60;
-    const shadowGround = groundHeightAt(shadowX, cloud.z);
-    const shadowPoint = project(camera, shadowX, shadowGround + 0.6, cloud.z);
-    if (!shadowPoint || shadowPoint.d > 4200) continue;
-    const shadowRadius = (cloud.size / shadowPoint.d) * camera.focal * 0.85;
-    if (shadowRadius < 4) continue;
-    const shadowGradient = ctx.createRadialGradient(
-      shadowPoint.x,
-      shadowPoint.y,
-      2,
-      shadowPoint.x,
-      shadowPoint.y,
-      shadowRadius,
-    );
-    shadowGradient.addColorStop(0, 'rgba(30,52,34,0.20)');
-    shadowGradient.addColorStop(1, 'rgba(30,52,34,0)');
-    ctx.fillStyle = shadowGradient;
-    ctx.save();
-    ctx.translate(shadowPoint.x, shadowPoint.y);
-    ctx.scale(1, 0.32);
-    ctx.translate(-shadowPoint.x, -shadowPoint.y);
-    ctx.beginPath();
-    ctx.arc(shadowPoint.x, shadowPoint.y, shadowRadius, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
+    const shadowX = cloud.x + drift * .14 + 60;
+    const groundH = groundHeightAt(shadowX, cloud.z);
+    const pt = project(cam, shadowX, groundH + .6, cloud.z);
+    if (!pt || pt.d > 4200) continue;
+    const radius = (cloud.size / pt.d) * cam.focal * .85;
+    if (radius < 4) continue;
+    const grad = g.createRadialGradient(pt.x, pt.y, 2, pt.x, pt.y, radius);
+    grad.addColorStop(0, 'rgba(30,52,34,0.20)');
+    grad.addColorStop(1, 'rgba(30,52,34,0)');
+    g.fillStyle = grad;
+    g.save();
+    g.translate(pt.x, pt.y);
+    g.scale(1, .32);
+    g.translate(-pt.x, -pt.y);
+    g.beginPath();
+    g.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
+    g.fill();
+    g.restore();
   }
 }
 
@@ -1109,180 +901,136 @@ function paintCloudShadows(ctx, camera, flight) {
  * The plane's own shadow racing over the fields below — the
  * pilot's altimeter of last resort.
  */
-function paintPlaneShadow(ctx, camera, flight) {
-  const groundBelow = groundHeightAt(flight.x, flight.z);
-  const heightAbove = flight.alt - groundBelow;
+function drawPlaneShadow(g, cam, sim) {
+  const groundBelow = groundHeightAt(sim.x, sim.z);
+  const heightAbove = sim.alt - groundBelow;
   if (heightAbove < 2 || heightAbove > 420) return;
-  const shadowCentre = project(
-    camera,
-    flight.x + heightAbove * 0.22,
-    groundBelow + 0.5,
-    flight.z,
-  );
-  const wingtipA = project(camera, flight.x - 6, groundBelow + 0.5, flight.z);
-  const wingtipB = project(camera, flight.x + 6, groundBelow + 0.5, flight.z);
-  if (!shadowCentre || !wingtipA || !wingtipB) return;
-  const shadowRadius = Math.max(4, Math.abs(wingtipB.x - wingtipA.x) * 0.62);
-  const shadowAlpha = clamp(0.42 - heightAbove * 0.0011, 0.07, 0.42);
-  const shadowGradient = ctx.createRadialGradient(
-    shadowCentre.x,
-    shadowCentre.y,
-    1,
-    shadowCentre.x,
-    shadowCentre.y,
-    shadowRadius,
-  );
-  shadowGradient.addColorStop(0, `rgba(24,40,24,${shadowAlpha})`);
-  shadowGradient.addColorStop(1, 'rgba(24,40,24,0)');
-  ctx.fillStyle = shadowGradient;
-  ctx.save();
-  ctx.translate(shadowCentre.x, shadowCentre.y);
-  ctx.rotate(-flight.heading * 0.4);
-  ctx.scale(1, 0.34);
-  ctx.translate(-shadowCentre.x, -shadowCentre.y);
-  ctx.beginPath();
-  ctx.arc(shadowCentre.x, shadowCentre.y, shadowRadius, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
+  const centre = project(cam, sim.x + heightAbove * .22, groundBelow + .5, sim.z);
+  const tipA = project(cam, sim.x - 6, groundBelow + .5, sim.z);
+  const tipB = project(cam, sim.x + 6, groundBelow + .5, sim.z);
+  if (!centre || !tipA || !tipB) return;
+  const radius = Math.max(4, Math.abs(tipB.x - tipA.x) * .62);
+  const alpha = clamp(.42 - heightAbove * .0011, .07, .42);
+  const grad = g.createRadialGradient(centre.x, centre.y, 1, centre.x, centre.y, radius);
+  grad.addColorStop(0, `rgba(24,40,24,${alpha})`);
+  grad.addColorStop(1, 'rgba(24,40,24,0)');
+  g.fillStyle = grad;
+  g.save();
+  g.translate(centre.x, centre.y);
+  g.rotate(-sim.heading * .4);
+  g.scale(1, .34);
+  g.translate(-centre.x, -centre.y);
+  g.beginPath();
+  g.arc(centre.x, centre.y, radius, 0, Math.PI * 2);
+  g.fill();
+  g.restore();
 }
 
 /** Airfield dressing: a hangar with a curved roof, and a windsock. */
-function paintAirfield(ctx, camera, flight) {
+function drawAirfield(g, cam, sim) {
   const strip = WORLD.runway;
   const hangarX = strip.x + 95;
   const hangarZ = strip.z + 130;
-  const baseHeight = groundHeightAt(hangarX, hangarZ);
-  const hangarHalfW = 58 / 2;
-  const hangarHalfD = 40 / 2;
-  const hangarHeight = 15;
-  const corners = {
-    sw: project(camera, hangarX - hangarHalfW, baseHeight, hangarZ - hangarHalfD),
-    se: project(camera, hangarX + hangarHalfW, baseHeight, hangarZ - hangarHalfD),
-    ne: project(camera, hangarX + hangarHalfW, baseHeight, hangarZ + hangarHalfD),
-    nw: project(camera, hangarX - hangarHalfW, baseHeight, hangarZ + hangarHalfD),
-    tsw: project(camera, hangarX - hangarHalfW, baseHeight + hangarHeight, hangarZ - hangarHalfD),
-    tse: project(camera, hangarX + hangarHalfW, baseHeight + hangarHeight, hangarZ - hangarHalfD),
-    tne: project(camera, hangarX + hangarHalfW, baseHeight + hangarHeight, hangarZ + hangarHalfD),
-    tnw: project(camera, hangarX - hangarHalfW, baseHeight + hangarHeight, hangarZ + hangarHalfD),
-    ridgeS: project(camera, hangarX, baseHeight + hangarHeight + 7, hangarZ - hangarHalfD),
-    ridgeN: project(camera, hangarX, baseHeight + hangarHeight + 7, hangarZ + hangarHalfD),
+  const baseH = groundHeightAt(hangarX, hangarZ);
+  const halfW = 58 / 2;
+  const halfD = 40 / 2;
+  const hangarH = 15;
+  const c = {
+    sw: project(cam, hangarX - halfW, baseH, hangarZ - halfD),
+    se: project(cam, hangarX + halfW, baseH, hangarZ - halfD),
+    ne: project(cam, hangarX + halfW, baseH, hangarZ + halfD),
+    nw: project(cam, hangarX - halfW, baseH, hangarZ + halfD),
+    tsw: project(cam, hangarX - halfW, baseH + hangarH, hangarZ - halfD),
+    tse: project(cam, hangarX + halfW, baseH + hangarH, hangarZ - halfD),
+    tne: project(cam, hangarX + halfW, baseH + hangarH, hangarZ + halfD),
+    tnw: project(cam, hangarX - halfW, baseH + hangarH, hangarZ + halfD),
+    ridgeS: project(cam, hangarX, baseH + hangarH + 7, hangarZ - halfD),
+    ridgeN: project(cam, hangarX, baseH + hangarH + 7, hangarZ + halfD),
   };
   if (
-    corners.sw && corners.se && corners.ne && corners.nw &&
-    corners.tsw && corners.tse && corners.tne && corners.tnw &&
-    corners.ridgeS && corners.ridgeN
+    c.sw && c.se && c.ne && c.nw &&
+    c.tsw && c.tse && c.tne && c.tnw &&
+    c.ridgeS && c.ridgeN
   ) {
-    fillQuad(ctx, corners.sw, corners.se, corners.tse, corners.tsw, '#8d9aa6');
-    fillQuad(ctx, corners.se, corners.ne, corners.tne, corners.tse, '#75828e');
-    fillQuad(ctx, corners.tsw, corners.ridgeS, corners.ridgeN, corners.tnw, '#5f6d7a');
-    fillQuad(ctx, corners.ridgeS, corners.tse, corners.tne, corners.ridgeN, '#6d7c8a');
+    quad(g, c.sw, c.se, c.tse, c.tsw, '#8d9aa6');
+    quad(g, c.se, c.ne, c.tne, c.tse, '#75828e');
+    quad(g, c.tsw, c.ridgeS, c.ridgeN, c.tnw, '#5f6d7a');
+    quad(g, c.ridgeS, c.tse, c.tne, c.ridgeN, '#6d7c8a');
     // Hangar doors on the south face.
-    ctx.fillStyle = '#46525e';
-    const doorWidth = (corners.se.x - corners.sw.x) * 0.24;
-    const doorHeight = (corners.sw.y - corners.tsw.y) * 0.72;
-    ctx.fillRect(
-      corners.sw.x + (corners.se.x - corners.sw.x) * 0.14,
-      corners.sw.y - doorHeight,
-      doorWidth,
-      doorHeight,
-    );
-    ctx.fillRect(
-      corners.sw.x + (corners.se.x - corners.sw.x) * 0.6,
-      corners.sw.y - doorHeight,
-      doorWidth,
-      doorHeight,
-    );
+    g.fillStyle = '#46525e';
+    const doorW = (c.se.x - c.sw.x) * .24;
+    const doorH = (c.sw.y - c.tsw.y) * .72;
+    g.fillRect(c.sw.x + (c.se.x - c.sw.x) * .14, c.sw.y - doorH, doorW, doorH);
+    g.fillRect(c.sw.x + (c.se.x - c.sw.x) * .6, c.sw.y - doorH, doorW, doorH);
   }
 
   // Windsock: pole plus an orange cone streaming with the wind.
   const sockX = strip.x - 52;
   const sockZ = strip.z + 40;
   const sockBase = groundHeightAt(sockX, sockZ);
-  const sockFoot = project(camera, sockX, sockBase, sockZ);
-  const sockTop = project(camera, sockX, sockBase + 9, sockZ);
+  const sockFoot = project(cam, sockX, sockBase, sockZ);
+  const sockTop = project(cam, sockX, sockBase + 9, sockZ);
   if (sockFoot && sockTop) {
-    ctx.strokeStyle = '#e8ecf0';
-    ctx.lineWidth = Math.max(1, 60 / sockFoot.d);
-    ctx.beginPath();
-    ctx.moveTo(sockFoot.x, sockFoot.y);
-    ctx.lineTo(sockTop.x, sockTop.y);
-    ctx.stroke();
-    const streamLength = 3.4 + Math.sin(flight.time * 2.6) * 0.5;
+    g.strokeStyle = '#e8ecf0';
+    g.lineWidth = Math.max(1, 60 / sockFoot.d);
+    g.beginPath();
+    g.moveTo(sockFoot.x, sockFoot.y);
+    g.lineTo(sockTop.x, sockTop.y);
+    g.stroke();
+    const streamLen = 3.4 + Math.sin(sim.time * 2.6) * .5;
     const sockTip = project(
-      camera,
-      sockX + streamLength,
-      sockBase + 8.4 + Math.sin(flight.time * 3.4) * 0.3,
+      cam,
+      sockX + streamLen,
+      sockBase + 8.4 + Math.sin(sim.time * 3.4) * .3,
       sockZ,
     );
     if (sockTip) {
-      ctx.fillStyle = '#f07f2e';
-      ctx.beginPath();
-      ctx.moveTo(sockTop.x, sockTop.y - 2);
-      ctx.lineTo(sockTip.x, sockTip.y);
-      ctx.lineTo(sockTop.x, sockTop.y + 2);
-      ctx.closePath();
-      ctx.fill();
+      g.fillStyle = '#f07f2e';
+      g.beginPath();
+      g.moveTo(sockTop.x, sockTop.y - 2);
+      g.lineTo(sockTip.x, sockTip.y);
+      g.lineTo(sockTop.x, sockTop.y + 2);
+      g.closePath();
+      g.fill();
     }
   }
 }
 
 /** Cumulus clouds: soft overlapping puffs, farthest first. */
-function paintClouds(ctx, camera, flight) {
-  const byDistance = [...flight.clouds].sort((cloudA, cloudB) => {
-    const distA = Math.hypot(cloudA.x - camera.camX, cloudA.z - camera.camZ);
-    const distB = Math.hypot(cloudB.x - camera.camX, cloudB.z - camera.camZ);
+function drawClouds(g, cam, sim) {
+  const sorted = [...sim.clouds].sort((a, b) => {
+    const distA = Math.hypot(a.x - cam.camX, a.z - cam.camZ);
+    const distB = Math.hypot(b.x - cam.camX, b.z - cam.camZ);
     return distB - distA;
   });
 
-  for (const cloud of byDistance) {
-    const drift = (flight.time * 3.2) % 4000;
-    const cloudX = cloud.x + drift * 0.14;
-    const centrePoint = project(camera, cloudX, cloud.alt, cloud.z);
-    if (!centrePoint || centrePoint.d > 6000) continue;
-    const cloudScale = (cloud.size / centrePoint.d) * camera.focal * 0.5;
-    if (cloudScale < 3) continue;
+  for (const cloud of sorted) {
+    const drift = (sim.time * 3.2) % 4000;
+    const cloudX = cloud.x + drift * .14;
+    const centre = project(cam, cloudX, cloud.alt, cloud.z);
+    if (!centre || centre.d > 6000) continue;
+    const scale = (cloud.size / centre.d) * cam.focal * .5;
+    if (scale < 3) continue;
 
-    // At golden hour the cumulus catch warm light on top and shade
-    // violet underneath.
-    const skyWarmth = flight.mission.sky.warm;
-    const undersideColour =
-      skyWarmth > 0.4 ? 'rgba(146,124,158,0.55)' : 'rgba(178,196,220,0.55)';
-    const litColour =
-      skyWarmth > 0.4 ? 'rgba(255,226,188,0.88)' : 'rgba(255,255,255,0.85)';
+    // At golden hour the cumulus catch warm light on top and
+    // shade violet underneath.
+    const warmth = sim.mission.sky.warm;
+    const underside = warmth > .4 ? 'rgba(146,124,158,0.55)' : 'rgba(178,196,220,0.55)';
+    const lit = warmth > .4 ? 'rgba(255,226,188,0.88)' : 'rgba(255,255,255,0.85)';
 
-    ctx.fillStyle = undersideColour;
-    ctx.beginPath();
-    ctx.ellipse(
-      centrePoint.x,
-      centrePoint.y + cloudScale * 0.2,
-      cloudScale * 1.02,
-      cloudScale * 0.3,
-      0,
-      0,
-      Math.PI * 2,
-    );
-    ctx.fill();
+    g.fillStyle = underside;
+    g.beginPath();
+    g.ellipse(centre.x, centre.y + scale * .2, scale * 1.02, scale * .3, 0, 0, Math.PI * 2);
+    g.fill();
 
-    ctx.fillStyle = litColour;
-    for (let puffIdx = 0; puffIdx < cloud.puffs; puffIdx += 1) {
-      const offsetX =
-        (hashCell(Math.round(cloud.seed), puffIdx) - 0.5) * cloudScale * 1.6;
-      const offsetY =
-        (hashCell(puffIdx, Math.round(cloud.seed)) - 0.5) * cloudScale * 0.34;
-      const puffRadius =
-        cloudScale *
-        (0.34 + hashCell(puffIdx * 3, Math.round(cloud.seed)) * 0.24);
-      ctx.beginPath();
-      ctx.ellipse(
-        centrePoint.x + offsetX,
-        centrePoint.y + offsetY,
-        puffRadius * 1.45,
-        puffRadius * 0.6,
-        0,
-        0,
-        Math.PI * 2,
-      );
-      ctx.fill();
+    g.fillStyle = lit;
+    for (let i = 0; i < cloud.puffs; i++) {
+      const offX = (hashCell(Math.round(cloud.seed), i) - .5) * scale * 1.6;
+      const offY = (hashCell(i, Math.round(cloud.seed)) - .5) * scale * .34;
+      const puffR = scale * (.34 + hashCell(i * 3, Math.round(cloud.seed)) * .24);
+      g.beginPath();
+      g.ellipse(centre.x + offX, centre.y + offY, puffR * 1.45, puffR * .6, 0, 0, Math.PI * 2);
+      g.fill();
     }
   }
 }
@@ -1291,306 +1039,243 @@ function paintClouds(ctx, camera, flight) {
  * The ring course: the next ring glows gold with a light pillar;
  * later rings wait their turn in teal.
  */
-function paintRings(ctx, camera, flight) {
-  const drawOrder = flight.rings
+function drawRings(g, cam, sim) {
+  const drawOrder = sim.rings
     .map((gate, index) => ({ gate, index }))
     .filter(({ gate }) => !gate.passed && !gate.missed)
     .sort(
-      (entryA, entryB) =>
-        Math.hypot(entryB.gate.x - camera.camX, entryB.gate.z - camera.camZ) -
-        Math.hypot(entryA.gate.x - camera.camX, entryA.gate.z - camera.camZ),
+      (a, b) =>
+        Math.hypot(b.gate.x - cam.camX, b.gate.z - cam.camZ) -
+        Math.hypot(a.gate.x - cam.camX, a.gate.z - cam.camZ),
     );
 
   for (const { gate, index } of drawOrder) {
-    const centrePoint = project(camera, gate.x, gate.alt, gate.z);
-    if (!centrePoint) continue;
-    const isNext = index === flight.ringIndex;
-    const radiusPx = (gate.radius / centrePoint.d) * camera.focal;
+    const centre = project(cam, gate.x, gate.alt, gate.z);
+    if (!centre) continue;
+    const isNext = index === sim.ringIndex;
+    const radiusPx = (gate.radius / centre.d) * cam.focal;
     if (radiusPx < 2) continue;
 
     if (isNext) {
       // A light pillar from the fields up to the ring, findable from afar.
-      const footPoint = project(
-        camera,
-        gate.x,
-        groundHeightAt(gate.x, gate.z),
-        gate.z,
-      );
-      if (footPoint) {
-        const pillarGradient = ctx.createLinearGradient(
-          0,
-          centrePoint.y,
-          0,
-          footPoint.y,
-        );
-        pillarGradient.addColorStop(0, 'rgba(255,210,90,0.30)');
-        pillarGradient.addColorStop(1, 'rgba(255,210,90,0.02)');
-        ctx.fillStyle = pillarGradient;
-        const pillarHalfWidth = Math.max(2, radiusPx * 0.16);
-        ctx.fillRect(
-          centrePoint.x - pillarHalfWidth,
-          centrePoint.y,
-          pillarHalfWidth * 2,
-          footPoint.y - centrePoint.y,
-        );
+      const foot = project(cam, gate.x, groundHeightAt(gate.x, gate.z), gate.z);
+      if (foot) {
+        const pillarGrad = g.createLinearGradient(0, centre.y, 0, foot.y);
+        pillarGrad.addColorStop(0, 'rgba(255,210,90,0.30)');
+        pillarGrad.addColorStop(1, 'rgba(255,210,90,0.02)');
+        g.fillStyle = pillarGrad;
+        const pillarHalf = Math.max(2, radiusPx * .16);
+        g.fillRect(centre.x - pillarHalf, centre.y, pillarHalf * 2, foot.y - centre.y);
       }
     }
 
-    const pulseScale = isNext ? 1 + Math.sin(flight.time * 4) * 0.045 : 1;
+    const pulse = isNext ? 1 + Math.sin(sim.time * 4) * .045 : 1;
 
     // A soft inner glow so the gate reads as a doorway of light.
     if (isNext) {
-      const innerGlow = ctx.createRadialGradient(
-        centrePoint.x,
-        centrePoint.y,
-        radiusPx * 0.1,
-        centrePoint.x,
-        centrePoint.y,
-        radiusPx,
+      const glow = g.createRadialGradient(
+        centre.x, centre.y, radiusPx * .1,
+        centre.x, centre.y, radiusPx,
       );
-      innerGlow.addColorStop(0, 'rgba(255,220,120,0.05)');
-      innerGlow.addColorStop(0.8, 'rgba(255,210,90,0.13)');
-      innerGlow.addColorStop(1, 'rgba(255,210,90,0)');
-      ctx.fillStyle = innerGlow;
-      ctx.beginPath();
-      ctx.arc(centrePoint.x, centrePoint.y, radiusPx * pulseScale, 0, Math.PI * 2);
-      ctx.fill();
+      glow.addColorStop(0, 'rgba(255,220,120,0.05)');
+      glow.addColorStop(.8, 'rgba(255,210,90,0.13)');
+      glow.addColorStop(1, 'rgba(255,210,90,0)');
+      g.fillStyle = glow;
+      g.beginPath();
+      g.arc(centre.x, centre.y, radiusPx * pulse, 0, Math.PI * 2);
+      g.fill();
     }
 
-    ctx.save();
-    ctx.shadowBlur = isNext ? 26 : 8;
-    ctx.shadowColor = isNext ? '#ffcf5e' : '#3fd8c8';
-    ctx.strokeStyle = isNext ? '#ffd35e' : 'rgba(63,216,200,0.75)';
-    ctx.lineWidth = clamp(radiusPx * 0.14, 2, 16);
-    ctx.beginPath();
-    ctx.arc(centrePoint.x, centrePoint.y, radiusPx * pulseScale, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.restore();
+    g.save();
+    g.shadowBlur = isNext ? 26 : 8;
+    g.shadowColor = isNext ? '#ffcf5e' : '#3fd8c8';
+    g.strokeStyle = isNext ? '#ffd35e' : 'rgba(63,216,200,0.75)';
+    g.lineWidth = clamp(radiusPx * .14, 2, 16);
+    g.beginPath();
+    g.arc(centre.x, centre.y, radiusPx * pulse, 0, Math.PI * 2);
+    g.stroke();
+    g.restore();
 
-    ctx.strokeStyle = isNext
-      ? 'rgba(255,255,255,0.9)'
-      : 'rgba(255,255,255,0.35)';
-    ctx.lineWidth = clamp(radiusPx * 0.05, 1, 5);
-    ctx.beginPath();
-    ctx.arc(centrePoint.x, centrePoint.y, radiusPx * pulseScale * 0.86, 0, Math.PI * 2);
-    ctx.stroke();
+    g.strokeStyle = isNext ? 'rgba(255,255,255,0.9)' : 'rgba(255,255,255,0.35)';
+    g.lineWidth = clamp(radiusPx * .05, 1, 5);
+    g.beginPath();
+    g.arc(centre.x, centre.y, radiusPx * pulse * .86, 0, Math.PI * 2);
+    g.stroke();
 
     if (isNext && radiusPx > 12) {
       // Marching dashes just outside the rim, turning slowly.
-      ctx.save();
-      ctx.strokeStyle = 'rgba(255,233,168,0.85)';
-      ctx.lineWidth = clamp(radiusPx * 0.045, 1.2, 4);
-      ctx.setLineDash([radiusPx * 0.34, radiusPx * 0.22]);
-      ctx.lineDashOffset = -flight.time * radiusPx * 0.55;
-      ctx.beginPath();
-      ctx.arc(centrePoint.x, centrePoint.y, radiusPx * pulseScale * 1.09, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.restore();
+      g.save();
+      g.strokeStyle = 'rgba(255,233,168,0.85)';
+      g.lineWidth = clamp(radiusPx * .045, 1.2, 4);
+      g.setLineDash([radiusPx * .34, radiusPx * .22]);
+      g.lineDashOffset = -sim.time * radiusPx * .55;
+      g.beginPath();
+      g.arc(centre.x, centre.y, radiusPx * pulse * 1.09, 0, Math.PI * 2);
+      g.stroke();
+      g.restore();
 
       // Sparkles orbiting the gate like fireflies in the slipstream.
-      ctx.fillStyle = 'rgba(255,240,190,0.9)';
-      for (let sparkIdx = 0; sparkIdx < 5; sparkIdx += 1) {
-        const orbitAngle = flight.time * 1.7 + sparkIdx * ((Math.PI * 2) / 5);
-        const sparkX = centrePoint.x + Math.cos(orbitAngle) * radiusPx * 1.02;
-        const sparkY = centrePoint.y + Math.sin(orbitAngle) * radiusPx * 1.02;
-        const sparkRadius = clamp(radiusPx * 0.05, 1, 3.4);
-        ctx.beginPath();
-        ctx.arc(sparkX, sparkY, sparkRadius, 0, Math.PI * 2);
-        ctx.fill();
+      g.fillStyle = 'rgba(255,240,190,0.9)';
+      for (let i = 0; i < 5; i++) {
+        const orbit = sim.time * 1.7 + i * ((Math.PI * 2) / 5);
+        const sx = centre.x + Math.cos(orbit) * radiusPx * 1.02;
+        const sy = centre.y + Math.sin(orbit) * radiusPx * 1.02;
+        const sparkR = clamp(radiusPx * .05, 1, 3.4);
+        g.beginPath();
+        g.arc(sx, sy, sparkR, 0, Math.PI * 2);
+        g.fill();
       }
     }
 
     // Ring number tag above the rim.
     if (radiusPx > 16) {
-      ctx.fillStyle = isNext ? '#ffe9a8' : 'rgba(220,255,250,0.8)';
-      ctx.font = `700 ${clamp(radiusPx * 0.42, 10, 30)}px system-ui, sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.fillText(
-        String(index + 1),
-        centrePoint.x,
-        centrePoint.y - radiusPx * pulseScale - 8,
-      );
+      g.fillStyle = isNext ? '#ffe9a8' : 'rgba(220,255,250,0.8)';
+      g.font = `700 ${clamp(radiusPx * .42, 10, 30)}px system-ui, sans-serif`;
+      g.textAlign = 'center';
+      g.fillText(String(index + 1), centre.x, centre.y - radiusPx * pulse - 8);
     }
   }
 }
 
 /** Friendly traffic and the bird flock: small life in the valley sky. */
-function paintTraffic(ctx, camera, flight) {
-  for (const trafficPlane of flight.traffic.planes) {
-    const orbitAngle = trafficPlane.phase + flight.time * trafficPlane.speed;
-    const planeX = trafficPlane.cx + Math.cos(orbitAngle) * trafficPlane.radius;
-    const planeZ = trafficPlane.cz + Math.sin(orbitAngle) * trafficPlane.radius;
-    const planePoint = project(camera, planeX, trafficPlane.alt, planeZ);
-    if (!planePoint || planePoint.d > 4200) continue;
-    const planeSize = clamp((16 / planePoint.d) * camera.focal, 3, 46);
-    drawTrafficPlane(
-      ctx,
-      planePoint.x,
-      planePoint.y,
-      planeSize,
-      Math.sign(trafficPlane.speed) * 0.5,
-      trafficPlane.colour,
-    );
+function drawTraffic(g, cam, sim) {
+  for (const tp of sim.traffic.planes) {
+    const orbit = tp.phase + sim.time * tp.speed;
+    const px = tp.cx + Math.cos(orbit) * tp.radius;
+    const pz = tp.cz + Math.sin(orbit) * tp.radius;
+    const pt = project(cam, px, tp.alt, pz);
+    if (!pt || pt.d > 4200) continue;
+    const size = clamp((16 / pt.d) * cam.focal, 3, 46);
+    drawTrafficPlane(g, pt.x, pt.y, size, Math.sign(tp.speed) * .5, tp.colour);
   }
 
   // Birds circle the river bend south of town.
-  const flockX = riverCenterAt(900) + Math.cos(flight.time * 0.11) * 130;
-  const flockZ = 900 + Math.sin(flight.time * 0.11) * 130;
-  ctx.strokeStyle = 'rgba(30,40,55,0.85)';
-  ctx.lineWidth = 1.6;
-  for (const bird of flight.traffic.birds) {
-    const birdPoint = project(
-      camera,
+  const flockX = riverCenterAt(900) + Math.cos(sim.time * .11) * 130;
+  const flockZ = 900 + Math.sin(sim.time * .11) * 130;
+  g.strokeStyle = 'rgba(30,40,55,0.85)';
+  g.lineWidth = 1.6;
+  for (const bird of sim.traffic.birds) {
+    const pt = project(
+      cam,
       flockX + bird.offset,
-      bird.alt + Math.sin(flight.time * 0.9 + bird.phase) * 3,
-      flockZ + bird.offset * 0.6,
+      bird.alt + Math.sin(sim.time * .9 + bird.phase) * 3,
+      flockZ + bird.offset * .6,
     );
-    if (!birdPoint || birdPoint.d > 1600) continue;
-    const wingFlap = Math.sin(flight.time * 9 + bird.phase) * 3.2;
-    const birdScale = clamp(260 / birdPoint.d, 1.4, 6);
-    ctx.beginPath();
-    ctx.moveTo(birdPoint.x - birdScale, birdPoint.y + wingFlap * 0.4);
-    ctx.quadraticCurveTo(
-      birdPoint.x - birdScale * 0.4,
-      birdPoint.y - wingFlap,
-      birdPoint.x,
-      birdPoint.y,
-    );
-    ctx.quadraticCurveTo(
-      birdPoint.x + birdScale * 0.4,
-      birdPoint.y - wingFlap,
-      birdPoint.x + birdScale,
-      birdPoint.y + wingFlap * 0.4,
-    );
-    ctx.stroke();
+    if (!pt || pt.d > 1600) continue;
+    const flap = Math.sin(sim.time * 9 + bird.phase) * 3.2;
+    const scale = clamp(260 / pt.d, 1.4, 6);
+    g.beginPath();
+    g.moveTo(pt.x - scale, pt.y + flap * .4);
+    g.quadraticCurveTo(pt.x - scale * .4, pt.y - flap, pt.x, pt.y);
+    g.quadraticCurveTo(pt.x + scale * .4, pt.y - flap, pt.x + scale, pt.y + flap * .4);
+    g.stroke();
   }
 }
 
 /** Wingtip contrails traced from the recorded flight path. */
-function paintContrails(ctx, camera, flight) {
-  if (flight.trail.length < 4) return;
-  ctx.strokeStyle = 'rgba(255,255,255,0.34)';
-  ctx.lineCap = 'round';
-  for (const sideSign of [-1, 1]) {
-    ctx.beginPath();
-    let pathStarted = false;
-    for (const trailPoint of flight.trail) {
-      const pointAge = flight.time - trailPoint.t;
-      if (pointAge > 1.7) continue;
-      const projected = project(camera, trailPoint.x, trailPoint.alt, trailPoint.z);
-      if (!projected) continue;
-      const lateralOffset = sideSign * clamp(900 / projected.d, 2, 26);
-      if (!pathStarted) {
-        ctx.moveTo(projected.x + lateralOffset, projected.y);
-        pathStarted = true;
+function drawContrails(g, cam, sim) {
+  if (sim.trail.length < 4) return;
+  g.strokeStyle = 'rgba(255,255,255,0.34)';
+  g.lineCap = 'round';
+  for (const s of [-1, 1]) {
+    g.beginPath();
+    let started = false;
+    for (const tp of sim.trail) {
+      const age = sim.time - tp.t;
+      if (age > 1.7) continue;
+      const pt = project(cam, tp.x, tp.alt, tp.z);
+      if (!pt) continue;
+      const lateral = s * clamp(900 / pt.d, 2, 26);
+      if (!started) {
+        g.moveTo(pt.x + lateral, pt.y);
+        started = true;
       } else {
-        ctx.lineTo(projected.x + lateralOffset, projected.y);
+        g.lineTo(pt.x + lateral, pt.y);
       }
     }
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
+    g.lineWidth = 1.6;
+    g.stroke();
   }
 }
 
 /** The effects layer: sparks, smoke and shockwaves. */
-function paintParticles(ctx, camera, flight) {
-  const effects = flight.fx;
-  if (!effects) return;
-  for (const particle of effects.particles) {
-    const lifeFraction = particle.life / particle.ttl;
-    const particlePoint = project(camera, particle.x, particle.y, particle.z);
-    if (!particlePoint) continue;
+function drawParticles(g, cam, sim) {
+  const fx = sim.fx;
+  if (!fx) return;
+  for (const p of fx.particles) {
+    const frac = p.life / p.ttl;
+    const pt = project(cam, p.x, p.y, p.z);
+    if (!pt) continue;
 
-    if (particle.kind === 'wave') {
-      const waveRadiusPx =
-        ((particle.size * (1 + lifeFraction * 0.9)) / particlePoint.d) *
-        camera.focal;
-      ctx.strokeStyle = `rgba(${particle.colour},${(1 - lifeFraction) * 0.8})`;
-      ctx.lineWidth = clamp(waveRadiusPx * 0.06, 1, 5);
-      ctx.beginPath();
-      ctx.arc(particlePoint.x, particlePoint.y, waveRadiusPx, 0, Math.PI * 2);
-      ctx.stroke();
+    if (p.kind === 'wave') {
+      const waveR = ((p.size * (1 + frac * .9)) / pt.d) * cam.focal;
+      g.strokeStyle = `rgba(${p.colour},${(1 - frac) * .8})`;
+      g.lineWidth = clamp(waveR * .06, 1, 5);
+      g.beginPath();
+      g.arc(pt.x, pt.y, waveR, 0, Math.PI * 2);
+      g.stroke();
       continue;
     }
 
-    const sizePx = clamp((particle.size / particlePoint.d) * camera.focal, 0.8, 26);
-    if (particle.kind === 'spark') {
-      ctx.save();
-      ctx.shadowBlur = sizePx * 2.2;
-      ctx.shadowColor = `rgba(${particle.colour},0.9)`;
-      ctx.fillStyle = `rgba(${particle.colour},${1 - lifeFraction * lifeFraction})`;
-      ctx.beginPath();
-      ctx.arc(particlePoint.x, particlePoint.y, sizePx, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+    const sizePx = clamp((p.size / pt.d) * cam.focal, .8, 26);
+    if (p.kind === 'spark') {
+      g.save();
+      g.shadowBlur = sizePx * 2.2;
+      g.shadowColor = `rgba(${p.colour},0.9)`;
+      g.fillStyle = `rgba(${p.colour},${1 - frac * frac})`;
+      g.beginPath();
+      g.arc(pt.x, pt.y, sizePx, 0, Math.PI * 2);
+      g.fill();
+      g.restore();
     } else {
-      const grownRadius = sizePx * (1 + lifeFraction * 2.6);
-      const smokeGradient = ctx.createRadialGradient(
-        particlePoint.x,
-        particlePoint.y,
-        1,
-        particlePoint.x,
-        particlePoint.y,
-        grownRadius,
-      );
-      smokeGradient.addColorStop(
-        0,
-        `rgba(${particle.colour},${0.34 * (1 - lifeFraction)})`,
-      );
-      smokeGradient.addColorStop(1, `rgba(${particle.colour},0)`);
-      ctx.fillStyle = smokeGradient;
-      ctx.beginPath();
-      ctx.arc(particlePoint.x, particlePoint.y, grownRadius, 0, Math.PI * 2);
-      ctx.fill();
+      const grownR = sizePx * (1 + frac * 2.6);
+      const grad = g.createRadialGradient(pt.x, pt.y, 1, pt.x, pt.y, grownR);
+      grad.addColorStop(0, `rgba(${p.colour},${.34 * (1 - frac)})`);
+      grad.addColorStop(1, `rgba(${p.colour},0)`);
+      g.fillStyle = grad;
+      g.beginPath();
+      g.arc(pt.x, pt.y, grownR, 0, Math.PI * 2);
+      g.fill();
     }
   }
 }
 
 /** Speed streaks at the frame edges when the plane is really moving. */
-function paintSpeedStreaks(ctx, camera, flight) {
-  if (flight.speed < 122) return;
-  const streakStrength = clamp((flight.speed - 122) / 55, 0, 1);
-  const frameW = camera.width;
-  const frameH = camera.height;
-  const tickIndex = Math.floor(flight.time * 24);
-  ctx.strokeStyle = `rgba(255,255,255,${0.05 + streakStrength * 0.09})`;
-  ctx.lineCap = 'round';
-  const streakCount = Math.round(6 + streakStrength * 12);
-  for (let streakIdx = 0; streakIdx < streakCount; streakIdx += 1) {
-    const streakAngle = hashCell(streakIdx, tickIndex) * Math.PI * 2;
-    const streakRadius =
-      Math.min(frameW, frameH) * (0.34 + hashCell(tickIndex, streakIdx) * 0.22);
-    const streakX = camera.cx + Math.cos(streakAngle) * streakRadius * 1.35;
-    const streakY = camera.cy + Math.sin(streakAngle) * streakRadius;
-    const streakLength =
-      14 + streakStrength * 30 * hashCell(streakIdx * 3, tickIndex);
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.moveTo(streakX, streakY);
-    ctx.lineTo(
-      streakX + Math.cos(streakAngle) * streakLength,
-      streakY + Math.sin(streakAngle) * streakLength * 0.7,
-    );
-    ctx.stroke();
+function drawSpeedStreaks(g, cam, sim) {
+  if (sim.speed < 122) return;
+  const strength = clamp((sim.speed - 122) / 55, 0, 1);
+  const W = cam.width;
+  const H = cam.height;
+  const tick = Math.floor(sim.time * 24);
+  g.strokeStyle = `rgba(255,255,255,${.05 + strength * .09})`;
+  g.lineCap = 'round';
+  const count = Math.round(6 + strength * 12);
+  for (let i = 0; i < count; i++) {
+    const angle = hashCell(i, tick) * Math.PI * 2;
+    const radius = Math.min(W, H) * (.34 + hashCell(tick, i) * .22);
+    const sx = cam.cx + Math.cos(angle) * radius * 1.35;
+    const sy = cam.cy + Math.sin(angle) * radius;
+    const len = 14 + strength * 30 * hashCell(i * 3, tick);
+    g.lineWidth = 1.4;
+    g.beginPath();
+    g.moveTo(sx, sy);
+    g.lineTo(sx + Math.cos(angle) * len, sy + Math.sin(angle) * len * .7);
+    g.stroke();
   }
 }
 
 /** A whisper of vignette, so the frame feels photographed. */
-function paintVignette(ctx, camera) {
-  const frameW = camera.width;
-  const frameH = camera.height;
-  const vignetteGradient = ctx.createRadialGradient(
-    camera.cx,
-    camera.cy,
-    Math.min(frameW, frameH) * 0.42,
-    camera.cx,
-    camera.cy,
-    Math.max(frameW, frameH) * 0.72,
+function drawVignette(g, cam) {
+  const W = cam.width;
+  const H = cam.height;
+  const grad = g.createRadialGradient(
+    cam.cx, cam.cy, Math.min(W, H) * .42,
+    cam.cx, cam.cy, Math.max(W, H) * .72,
   );
-  vignetteGradient.addColorStop(0, 'rgba(4,10,20,0)');
-  vignetteGradient.addColorStop(1, 'rgba(4,10,20,0.17)');
-  ctx.fillStyle = vignetteGradient;
-  ctx.fillRect(0, 0, frameW, frameH);
+  grad.addColorStop(0, 'rgba(4,10,20,0)');
+  grad.addColorStop(1, 'rgba(4,10,20,0.17)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, W, H);
 }
 
 /**
@@ -1598,35 +1283,30 @@ function paintVignette(ctx, camera) {
  * road, runway, town, clouds, rings, traffic, contrails, then the
  * player's own aircraft (or cockpit frame) in front.
  */
-export function drawScene(ctx, flight, viewName) {
-  const camera = makeCamera(
-    flight,
-    ctx.canvas.width,
-    ctx.canvas.height,
-    viewName,
-  );
-  paintSky(ctx, camera, flight);
-  paintGround(ctx, camera, flight);
-  paintRibbon(ctx, camera, flight, riverCenterAt, RIVER_HALF_WIDTH + 7, '#2f6d9e', null);
-  paintRibbon(ctx, camera, flight, riverCenterAt, RIVER_HALF_WIDTH, '#3f8fd2', null);
-  paintRiverSparkle(ctx, camera, flight);
-  paintRibbon(ctx, camera, flight, roadCenterAt, ROAD_HALF_WIDTH, '#565d66', '#e8e4d2');
-  paintRoadCars(ctx, camera, flight);
-  paintCloudShadows(ctx, camera, flight);
-  paintRunway(ctx, camera, flight);
-  paintAirfield(ctx, camera, flight);
-  paintFarms(ctx, camera, flight);
-  paintTrees(ctx, camera, flight);
-  paintTown(ctx, camera, flight);
-  paintTurbines(ctx, camera, flight);
-  if (viewName !== 'cockpit') paintPlaneShadow(ctx, camera, flight);
-  paintClouds(ctx, camera, flight);
-  paintRings(ctx, camera, flight);
-  paintTraffic(ctx, camera, flight);
-  paintContrails(ctx, camera, flight);
-  paintParticles(ctx, camera, flight);
-  paintSpeedStreaks(ctx, camera, flight);
-  drawPlayerPlane(ctx, camera, flight, viewName);
-  paintVignette(ctx, camera);
-  return camera;
+export function drawScene(g, sim, viewName) {
+  const cam = makeCamera(sim, g.canvas.width, g.canvas.height, viewName);
+  drawSky(g, cam, sim);
+  drawGround(g, cam, sim);
+  drawRibbon(g, cam, sim, riverCenterAt, RIVER_HALF_WIDTH + 7, '#2f6d9e', null);
+  drawRibbon(g, cam, sim, riverCenterAt, RIVER_HALF_WIDTH, '#3f8fd2', null);
+  drawRiverSparkle(g, cam, sim);
+  drawRibbon(g, cam, sim, roadCenterAt, ROAD_HALF_WIDTH, '#565d66', '#e8e4d2');
+  drawRoadCars(g, cam, sim);
+  drawCloudShadows(g, cam, sim);
+  drawRunway(g, cam, sim);
+  drawAirfield(g, cam, sim);
+  drawFarms(g, cam, sim);
+  drawTrees(g, cam, sim);
+  drawTown(g, cam, sim);
+  drawTurbines(g, cam, sim);
+  if (viewName !== 'cockpit') drawPlaneShadow(g, cam, sim);
+  drawClouds(g, cam, sim);
+  drawRings(g, cam, sim);
+  drawTraffic(g, cam, sim);
+  drawContrails(g, cam, sim);
+  drawParticles(g, cam, sim);
+  drawSpeedStreaks(g, cam, sim);
+  drawPlayerPlane(g, cam, sim, viewName);
+  drawVignette(g, cam);
+  return cam;
 }

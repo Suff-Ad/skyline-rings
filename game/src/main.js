@@ -10,47 +10,38 @@ import { MISSIONS, STEP, WORLD } from './config.js';
 import { createAudio } from './audio.js';
 import { shakeOffset } from './effects.js';
 import {
-  createFlight,
-  nextRing,
-  stepFlight,
-  EVENT_CRASH,
-  EVENT_LANDED,
-  EVENT_RING,
-  EVENT_RING_MISSED,
+  createFlight, nextRing, stepFlight,
+  EVENT_CRASH, EVENT_LANDED, EVENT_RING, EVENT_RING_MISSED,
 } from './flight.js';
 import { drawHud } from './hud.js';
 import { createInput } from './input.js';
 import { drawScene } from './render.js';
 import {
-  drawCrash,
-  drawHelp,
-  drawLanded,
-  drawPause,
-  drawTitle,
+  drawCrash, drawHelp, drawLanded, drawPause, drawTitle,
 } from './screens.js';
 import { stageShot } from './shots.js';
 import { clamp } from './random.js';
 
-const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
-const statusLine = document.getElementById('status');
-const audio = createAudio();
-const input = createInput(canvas);
+const canvasEl = document.getElementById('game');
+const g2d = canvasEl.getContext('2d');
+const statusEl = document.getElementById('status');
+const sfx = createAudio();
+const pilotInput = createInput(canvasEl);
 
-const query = new URLSearchParams(window.location.search);
-const seed = Number(query.get('seed')) || 7;
-const shotName = query.get('shot');
+const params = new URLSearchParams(window.location.search);
+const baseSeed = Number(params.get('seed')) || 7;
+const shotParam = params.get('shot');
 
 // Screen flow: title | play | pause | help | over.
-let screen = 'title';
-let selectedMission = 1;
-let view = 'chase';
-let state = createFlight(MISSIONS[0], seed);
-let overTimer = 0;
-let demoSeed = seed;
-const bestScores = readBestScores();
+let mode = 'title';
+let pickedMission = 1;
+let cameraView = 'chase';
+let sim = createFlight(MISSIONS[0], baseSeed);
+let overClock = 0;
+let demoSeed = baseSeed;
+const bestByMission = loadBestScores();
 
-function readBestScores() {
+function loadBestScores() {
   try {
     return JSON.parse(window.localStorage.getItem('skyline-rings-best') || '{}');
   } catch {
@@ -58,14 +49,11 @@ function readBestScores() {
   }
 }
 
-function rememberBestScore(missionId, score) {
-  if (!bestScores[missionId] || score > bestScores[missionId]) {
-    bestScores[missionId] = score;
+function storeBestScore(missionId, score) {
+  if (!bestByMission[missionId] || score > bestByMission[missionId]) {
+    bestByMission[missionId] = score;
     try {
-      window.localStorage.setItem(
-        'skyline-rings-best',
-        JSON.stringify(bestScores),
-      );
+      window.localStorage.setItem('skyline-rings-best', JSON.stringify(bestByMission));
     } catch {
       // Storage may be unavailable (file://, privacy mode); best
       // scores are only a nicety.
@@ -74,27 +62,23 @@ function rememberBestScore(missionId, score) {
 }
 
 /** Match the canvas to the window, capped at 2x for performance. */
-function fitCanvas() {
-  const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = Math.round(window.innerWidth * pixelRatio);
-  canvas.height = Math.round(window.innerHeight * pixelRatio);
+function sizeCanvas() {
+  const ratio = Math.min(window.devicePixelRatio || 1, 2);
+  canvasEl.width = Math.round(window.innerWidth * ratio);
+  canvasEl.height = Math.round(window.innerHeight * ratio);
 }
-window.addEventListener('resize', fitCanvas);
-fitCanvas();
+window.addEventListener('resize', sizeCanvas);
+sizeCanvas();
 
 /** Launch a fresh sortie on the currently selected mission. */
-function startSortie() {
+function launchSortie() {
   const mission =
-    MISSIONS.find((candidate) => candidate.id === selectedMission) ||
-    MISSIONS[0];
-  state = createFlight(
-    mission,
-    seed + mission.id * 1000 + Math.floor(Math.random() * 0),
-  );
-  state.seed = seed;
-  screen = 'play';
-  overTimer = 0;
-  statusLine.textContent = `Mission ${mission.id}, ${mission.name}. Fly through the gold ring.`;
+    MISSIONS.find((m) => m.id === pickedMission) || MISSIONS[0];
+  sim = createFlight(mission, baseSeed + mission.id * 1000 + Math.floor(Math.random() * 0));
+  sim.seed = baseSeed;
+  mode = 'play';
+  overClock = 0;
+  statusEl.textContent = `Mission ${mission.id}, ${mission.name}. Fly through the gold ring.`;
 }
 
 /**
@@ -102,178 +86,171 @@ function startSortie() {
  * runway), hold its altitude, keep a sensible speed. Enough to
  * show the valley off behind the mission cards.
  */
-function autopilotControls(flight) {
-  const gate = nextRing(flight);
-  const targetX = gate ? gate.x : WORLD.runway.x;
-  const targetZ = gate ? gate.z : WORLD.runway.z + 200;
-  const targetAlt = gate ? gate.alt : 26;
+function autopilot(f) {
+  const ring = nextRing(f);
+  const targetX = ring ? ring.x : WORLD.runway.x;
+  const targetZ = ring ? ring.z : WORLD.runway.z + 200;
+  const targetAlt = ring ? ring.alt : 26;
 
-  const wantedHeading = Math.atan2(targetX - flight.x, targetZ - flight.z);
-  let headingError = wantedHeading - flight.heading;
-  while (headingError > Math.PI) headingError -= Math.PI * 2;
-  while (headingError < -Math.PI) headingError += Math.PI * 2;
+  const headingWanted = Math.atan2(targetX - f.x, targetZ - f.z);
+  let headingErr = headingWanted - f.heading;
+  while (headingErr > Math.PI) headingErr -= Math.PI * 2;
+  while (headingErr < -Math.PI) headingErr += Math.PI * 2;
 
-  const roll = clamp(headingError * 1.5, -0.85, 0.85);
-  const altitudeError = targetAlt - flight.alt;
-  const pitch = clamp(altitudeError * 0.012, -0.4, 0.4);
-  const wantedSpeed = gate ? 116 : 84;
-  const throttleDelta = clamp((wantedSpeed - flight.speed) * 0.02, -0.5, 0.5);
+  const roll = clamp(headingErr * 1.5, -.85, .85);
+  const altErr = targetAlt - f.alt;
+  const pitch = clamp(altErr * .012, -.4, .4);
+  const speedWanted = ring ? 116 : 84;
+  const throttleDelta = clamp((speedWanted - f.speed) * .02, -.5, .5);
   return { roll, pitch, throttleDelta, boost: false };
 }
 
 /** Turn flight events into sounds and the debrief transition. */
-function reactToFlightEvents(events) {
+function reactToEvents(events) {
   if (events & EVENT_RING) {
-    audio.ringChime(state.lastRing ? state.lastRing.centred : 0.5);
+    sfx.ringChime(sim.lastRing ? sim.lastRing.centred : .5);
   }
-  if (events & EVENT_RING_MISSED) audio.click();
-  if (events & EVENT_CRASH) audio.crashThud();
-  if (events & EVENT_LANDED) audio.landingHorn();
-  if (state.outcome && screen === 'play') {
-    overTimer += STEP;
-    if (overTimer > 1.1) {
-      screen = 'over';
-      if (state.outcome === 'landed') {
-        rememberBestScore(state.mission.id, state.score);
-      }
+  if (events & EVENT_RING_MISSED) sfx.click();
+  if (events & EVENT_CRASH) sfx.crashThud();
+  if (events & EVENT_LANDED) sfx.landingHorn();
+  if (sim.outcome && mode === 'play') {
+    overClock += STEP;
+    if (overClock > 1.1) {
+      mode = 'over';
+      if (sim.outcome === 'landed') storeBestScore(sim.mission.id, sim.score);
     }
   }
 }
 
 /** One-shot keys and clicks, handled per screen. */
-function handleUiEvents() {
-  for (const uiEvent of input.takeEvents()) {
-    if (uiEvent.type === 'click') {
-      audio.start();
-      if (screen === 'title') {
+function handleUi() {
+  for (const ev of pilotInput.takeEvents()) {
+    if (ev.type === 'click') {
+      sfx.start();
+      if (mode === 'title') {
         // The mission cards occupy the middle band: a click there
         // picks a mission, a click anywhere else launches.
-        if (uiEvent.y > 0.34 && uiEvent.y < 0.54) {
-          const cardIndex = clamp(Math.floor((uiEvent.x - 0.06) / 0.3), 0, 2);
-          selectedMission = MISSIONS[cardIndex].id;
-          audio.click();
+        if (ev.y > .34 && ev.y < .54) {
+          const cardIdx = clamp(Math.floor((ev.x - .06) / .3), 0, 2);
+          pickedMission = MISSIONS[cardIdx].id;
+          sfx.click();
         } else {
-          startSortie();
+          launchSortie();
         }
-      } else if (screen === 'over') {
-        startSortie();
+      } else if (mode === 'over') {
+        launchSortie();
       }
       continue;
     }
 
-    const key = uiEvent.key;
+    const key = ev.key;
     if (key === 'm') {
-      audio.toggleMute();
+      sfx.toggleMute();
       continue;
     }
 
-    if (screen === 'title') {
+    if (mode === 'title') {
       if (key === '1' || key === '2' || key === '3') {
-        selectedMission = Number(key);
-        audio.click();
+        pickedMission = Number(key);
+        sfx.click();
       } else if (key === 'enter' || key === ' ') {
-        audio.start();
-        startSortie();
+        sfx.start();
+        launchSortie();
       } else if (key === 'h') {
-        screen = 'help';
+        mode = 'help';
       }
-    } else if (screen === 'play') {
+    } else if (mode === 'play') {
       if (key === 'p' || key === 'escape') {
-        screen = 'pause';
+        mode = 'pause';
       } else if (key === 'c') {
-        view = view === 'chase' ? 'cockpit' : 'chase';
-        audio.click();
+        cameraView = cameraView === 'chase' ? 'cockpit' : 'chase';
+        sfx.click();
       } else if (key === 'h') {
-        screen = 'help';
+        mode = 'help';
       }
-    } else if (screen === 'pause') {
-      if (key === 'p' || key === 'escape') screen = 'play';
-      else if (key === 'r') startSortie();
-      else if (key === 'q') screen = 'title';
-    } else if (screen === 'help') {
+    } else if (mode === 'pause') {
+      if (key === 'p' || key === 'escape') mode = 'play';
+      else if (key === 'r') launchSortie();
+      else if (key === 'q') mode = 'title';
+    } else if (mode === 'help') {
       if (key === 'h' || key === 'escape') {
-        screen =
-          state && state.time > 0 && !state.outcome && screen !== 'title'
-            ? 'play'
-            : 'title';
+        mode =
+          sim && sim.time > 0 && !sim.outcome && mode !== 'title' ? 'play' : 'title';
       }
-    } else if (screen === 'over') {
-      if (key === 'enter' || key === ' ') startSortie();
-      else if (key === 'q') screen = 'title';
+    } else if (mode === 'over') {
+      if (key === 'enter' || key === ' ') launchSortie();
+      else if (key === 'q') mode = 'title';
     }
   }
 }
 
 /** Advance the world by one fixed step, according to the screen. */
-function simulateStep() {
-  handleUiEvents();
-  if (screen === 'title') {
-    const events = stepFlight(state, autopilotControls(state), STEP);
-    if (state.outcome || events & EVENT_LANDED) {
+function stepWorld() {
+  handleUi();
+  if (mode === 'title') {
+    const events = stepFlight(sim, autopilot(sim), STEP);
+    if (sim.outcome || events & EVENT_LANDED) {
       demoSeed += 1;
-      state = createFlight(MISSIONS[0], demoSeed);
+      sim = createFlight(MISSIONS[0], demoSeed);
     }
-  } else if (screen === 'play') {
-    reactToFlightEvents(stepFlight(state, input.controls(), STEP));
+  } else if (mode === 'play') {
+    reactToEvents(stepFlight(sim, pilotInput.controls(), STEP));
   }
-  audio.update(state, screen === 'play');
+  sfx.update(sim, mode === 'play');
 }
 
 /**
  * Draw the frame: the scene under camera shake, the ring flash
  * over it, then steady instruments and whichever overlay is up.
  */
-function renderFrame() {
-  const shake = shakeOffset(state);
-  ctx.save();
-  ctx.translate(shake.x, shake.y);
-  drawScene(ctx, state, view);
-  ctx.restore();
+function drawFrame() {
+  const shake = shakeOffset(sim);
+  g2d.save();
+  g2d.translate(shake.x, shake.y);
+  drawScene(g2d, sim, cameraView);
+  g2d.restore();
 
-  if (state.fx && state.fx.flash > 0) {
-    ctx.fillStyle = `rgba(${state.fx.flashColour},${state.fx.flash * 0.16})`;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  if (sim.fx && sim.fx.flash > 0) {
+    g2d.fillStyle = `rgba(${sim.fx.flashColour},${sim.fx.flash * .16})`;
+    g2d.fillRect(0, 0, canvasEl.width, canvasEl.height);
   }
 
-  if (screen === 'play' || screen === 'pause' || screen === 'over') {
-    drawHud(ctx, state, view);
+  if (mode === 'play' || mode === 'pause' || mode === 'over') {
+    drawHud(g2d, sim, cameraView);
   }
-  if (screen === 'title') {
-    drawTitle(ctx, selectedMission, bestScores, state.time);
-  } else if (screen === 'pause') {
-    drawPause(ctx);
-  } else if (screen === 'help') {
-    drawHelp(ctx);
-  } else if (screen === 'over') {
-    if (state.outcome === 'landed') {
-      drawLanded(ctx, state, bestScores[state.mission.id]);
-    } else {
-      drawCrash(ctx, state);
-    }
+  if (mode === 'title') {
+    drawTitle(g2d, pickedMission, bestByMission, sim.time);
+  } else if (mode === 'pause') {
+    drawPause(g2d);
+  } else if (mode === 'help') {
+    drawHelp(g2d);
+  } else if (mode === 'over') {
+    if (sim.outcome === 'landed') drawLanded(g2d, sim, bestByMission[sim.mission.id]);
+    else drawCrash(g2d, sim);
   }
 }
 
 // Screenshot mode: stage one frozen frame and stop. The capture
 // tool waits for __shotReady; there is no audio and no loop, so
 // the frame is identical every time.
-if (shotName) {
-  const staged = stageShot(shotName, seed);
-  state = staged.state;
-  view = staged.view;
-  screen = staged.screen;
-  renderFrame();
+if (shotParam) {
+  const staged = stageShot(shotParam, baseSeed);
+  sim = staged.state;
+  cameraView = staged.view;
+  mode = staged.screen;
+  drawFrame();
   window.__shotReady = true;
 } else {
   let accumulator = 0;
-  let lastTimestamp = performance.now();
+  let lastStamp = performance.now();
   const frame = (now) => {
-    accumulator += Math.min(0.25, (now - lastTimestamp) / 1000);
-    lastTimestamp = now;
+    accumulator += Math.min(.25, (now - lastStamp) / 1e3);
+    lastStamp = now;
     while (accumulator >= STEP) {
-      simulateStep();
+      stepWorld();
       accumulator -= STEP;
     }
-    renderFrame();
+    drawFrame();
     window.requestAnimationFrame(frame);
   };
   window.requestAnimationFrame(frame);
@@ -283,15 +260,15 @@ if (shotName) {
 // a sortie, or step the simulation by hand.
 window.__skyline = {
   get state() {
-    return state;
+    return sim;
   },
   get screen() {
-    return screen;
+    return mode;
   },
-  start: startSortie,
+  start: launchSortie,
   stepOnce(controls) {
     return stepFlight(
-      state,
+      sim,
       controls || { roll: 0, pitch: 0, throttleDelta: 0, boost: false },
       STEP,
     );

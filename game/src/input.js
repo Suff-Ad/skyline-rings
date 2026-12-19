@@ -1,102 +1,101 @@
-// Everything the pilot touches, gathered into one place.
+// Pilot input, collected in a single module.
 //
-// Keyboard and mouse both feed the same four channels the flight
-// model reads: roll, pitch, throttle change and boost. Mouse
-// steering only takes over while the pointer is actually moving and
-// no steering key is held, so the two styles never fight each
-// other. One-shot actions — pause, view changes, mission picks —
-// are queued as events for the main loop to consume.
+// Keyboard and mouse both drive the four channels the flight model
+// consumes: roll, pitch, throttle change and boost. Pointer
+// steering engages only while the mouse is actually moving and no
+// steering key is down, so the two schemes never fight. One-shot
+// actions (pause, view switches, mission picks) queue up as events
+// for the main loop to drain.
 
 import { clamp } from './random.js';
 
 /**
- * Bind the input tracker to the game canvas.
- * Returns { controls, takeEvents }.
+ * Attach the input tracker to the game canvas.
+ * Resolves to { controls, takeEvents }.
  */
-export function createInput(surface) {
-  const pressed = new Set();
-  const queued = [];
-  let pointerX = 0.5;
-  let pointerY = 0.5;
-  let pointerMovedAt = -10;
-  let wheelAccum = 0;
+export function createInput(canvasEl) {
+  const heldKeys = new Set();
+  const pending = [];
+  let ptrX = .5;
+  let ptrY = .5;
+  let ptrSeenAt = -10;
+  let wheelPool = 0;
 
-  const swallowKeys = ['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '];
+  const blockedKeys = ['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '];
 
-  window.addEventListener('keydown', (evt) => {
-    const name = evt.key.toLowerCase();
-    if (swallowKeys.includes(name)) evt.preventDefault();
-    if (!evt.repeat) queued.push({ type: 'key', key: name });
-    pressed.add(name);
+  window.addEventListener('keydown', (ev) => {
+    const keyName = ev.key.toLowerCase();
+    if (blockedKeys.includes(keyName)) ev.preventDefault();
+    if (!ev.repeat) pending.push({ type: 'key', key: keyName });
+    heldKeys.add(keyName);
   });
-  window.addEventListener('keyup', (evt) => {
-    pressed.delete(evt.key.toLowerCase());
+  window.addEventListener('keyup', (ev) => {
+    heldKeys.delete(ev.key.toLowerCase());
   });
-  window.addEventListener('blur', () => pressed.clear());
+  window.addEventListener('blur', () => heldKeys.clear());
 
-  surface.addEventListener('pointermove', (evt) => {
-    pointerX = evt.clientX / window.innerWidth;
-    pointerY = evt.clientY / window.innerHeight;
-    pointerMovedAt = performance.now() / 1000;
+  canvasEl.addEventListener('pointermove', (ev) => {
+    ptrX = ev.clientX / window.innerWidth;
+    ptrY = ev.clientY / window.innerHeight;
+    ptrSeenAt = performance.now() / 1e3;
   });
-  surface.addEventListener('pointerdown', (evt) => {
-    queued.push({
+  canvasEl.addEventListener('pointerdown', (ev) => {
+    pending.push({
       type: 'click',
-      x: evt.clientX / window.innerWidth,
-      y: evt.clientY / window.innerHeight,
+      x: ev.clientX / window.innerWidth,
+      y: ev.clientY / window.innerHeight,
     });
   });
-  surface.addEventListener(
+  canvasEl.addEventListener(
     'wheel',
-    (evt) => {
-      evt.preventDefault();
-      wheelAccum += -Math.sign(evt.deltaY) * 0.09;
+    (ev) => {
+      ev.preventDefault();
+      wheelPool += -Math.sign(ev.deltaY) * 9e-2;
     },
     { passive: false },
   );
 
-  const anyHeld = (...names) => names.some((name) => pressed.has(name));
+  const isHeld = (...keyNames) => keyNames.some((k) => heldKeys.has(k));
 
-  /** Snapshot of the control channels for a single simulation step. */
+  /** Control channel snapshot for one simulation step. */
   function controls() {
-    let rollInput = 0;
-    let pitchInput = 0;
-    if (anyHeld('arrowleft', 'a')) rollInput -= 1;
-    if (anyHeld('arrowright', 'd')) rollInput += 1;
-    if (anyHeld('arrowup', 'w')) pitchInput += 1;
-    if (anyHeld('arrowdown', 's')) pitchInput -= 1;
+    let rollCmd = 0;
+    let pitchCmd = 0;
+    if (isHeld('arrowleft', 'a')) rollCmd -= 1;
+    if (isHeld('arrowright', 'd')) rollCmd += 1;
+    if (isHeld('arrowup', 'w')) pitchCmd += 1;
+    if (isHeld('arrowdown', 's')) pitchCmd -= 1;
 
-    // Pointer steering: distance from screen centre becomes bank and
-    // climb, with a small dead zone around the middle. It only
-    // applies while the pointer moved recently and the keyboard is
-    // not steering.
-    const pointerFresh = performance.now() / 1000 - pointerMovedAt < 2.5;
-    if (pointerFresh && rollInput === 0 && pitchInput === 0) {
-      const offsetX = (pointerX - 0.5) * 2;
-      const offsetY = (0.5 - pointerY) * 2;
-      rollInput = Math.abs(offsetX) > 0.12 ? clamp(offsetX * 1.6, -1, 1) : 0;
-      pitchInput = Math.abs(offsetY) > 0.12 ? clamp(offsetY * 1.4, -1, 1) : 0;
+    // Mouse steering: offset from screen centre maps to bank and
+    // climb, with a small dead zone in the middle. Active only
+    // while the pointer moved recently and keys are not steering.
+    const ptrRecent = performance.now() / 1e3 - ptrSeenAt < 2.5;
+    if (ptrRecent && rollCmd === 0 && pitchCmd === 0) {
+      const dx = (ptrX - .5) * 2;
+      const dy = (.5 - ptrY) * 2;
+      rollCmd = Math.abs(dx) > .12 ? clamp(dx * 1.6, -1, 1) : 0;
+      pitchCmd = Math.abs(dy) > .12 ? clamp(dy * 1.4, -1, 1) : 0;
     }
 
     let throttleDelta = 0;
-    if (anyHeld('r')) throttleDelta += 0.55;
-    if (anyHeld('f')) throttleDelta -= 0.55;
-    throttleDelta += wheelAccum * 8;
-    wheelAccum = 0;
+    if (isHeld('r')) throttleDelta += .55;
+    if (isHeld('f')) throttleDelta -= .55;
+    throttleDelta += wheelPool * 8;
+    wheelPool = 0;
 
     return {
-      roll: rollInput,
-      pitch: pitchInput,
+      roll: rollCmd,
+      pitch: pitchCmd,
       throttleDelta,
-      boost: anyHeld('shift'),
+      boost: isHeld('shift'),
     };
   }
 
-  /** Hand over the queued one-shot events and clear the queue. */
+  /** Drain the one-shot event queue. */
   function takeEvents() {
-    const batch = queued.slice();
-    queued.length = 0;
-    return batch;
+    const out = pending.slice();
+    pending.length = 0;
+    return out;
   }
 
   return { controls, takeEvents };

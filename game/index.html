@@ -1,43 +1,39 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Skyline Rings — a valley flight game</title>
     <style>
-      /* The canvas fills the whole window; nothing scrolls. */
-      html,
-      body {
-        margin: 0;
+      /* Full-window canvas; the page itself never scrolls. */
+      html, body {
         height: 100%;
+        margin: 0;
         overflow: hidden;
         background: #0b1626;
       }
       #game {
+        display: block;
         position: fixed;
         inset: 0;
         width: 100%;
         height: 100%;
-        display: block;
-        touch-action: none;
         cursor: crosshair;
+        touch-action: none;
       }
-      /* Screen-reader status line, kept out of the visual layout. */
+      /* Status line for screen readers, hidden from the layout. */
       #status {
         position: absolute;
+        overflow: hidden;
         width: 1px;
         height: 1px;
-        overflow: hidden;
-        clip-path: inset(50%);
         white-space: nowrap;
+        clip-path: inset(50%);
       }
     </style>
   </head>
   <body>
-    <canvas
-      id="game"
-      aria-label="Skyline Rings: fly the plane through the glowing rings and land on the runway"
-    ></canvas>
+    <canvas id="game" aria-label="Skyline Rings: fly the plane through the glowing rings and land on the runway"></canvas>
     <p id="status" role="status" aria-live="polite"></p>
     <script type="module" src="./src/main.js"></script>
   </body>

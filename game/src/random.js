@@ -1,57 +1,56 @@
-// Repeatable randomness for Skyline Rings.
+// Deterministic randomness helpers for Skyline Rings.
 //
-// Two tools live here: a seeded stream that lays out courses and air
-// traffic, and a stateless hash over grid cells. The hash is what lets
-// the farmland patchwork keep its colours from one visit to the next
-// without the game ever storing a map of the ground.
+// Two pieces: a seeded generator that arranges courses and traffic,
+// plus a pure hash over ground cells. The hash keeps every farmland
+// patch the same colour on every visit, so the world never needs a
+// stored map of the terrain.
 
 /**
- * Mulberry32 stream. Tiny and quick, and plenty good enough for
- * placing rings, clouds and traffic.
+ * Mulberry32: small, fast, and more than random enough to scatter
+ * rings, clouds and other aircraft around the valley.
  */
-export function makeRng(seedValue) {
-  let cursor = (seedValue >>> 0) || 1;
-  return function draw() {
-    cursor = (cursor + 0x6d2b79f5) >>> 0;
-    let word = cursor;
-    word = Math.imul(word ^ (word >>> 15), word | 1);
-    word ^= word + Math.imul(word ^ (word >>> 7), word | 61);
-    return ((word ^ (word >>> 14)) >>> 0) / 4294967296;
+export function makeRng(seedInput) {
+  let state = (seedInput >>> 0) || 1;
+  return function next() {
+    state = (state + 0x6D2B79F5) >>> 0;
+    let bits = state;
+    bits = Math.imul(bits ^ (bits >>> 15), bits | 1);
+    bits ^= bits + Math.imul(bits ^ (bits >>> 7), bits | 61);
+    return ((bits ^ (bits >>> 14)) >>> 0) / 0x100000000;
   };
 }
 
 /**
- * Hash of one ground cell into [0, 1). Pure function of the cell
- * coordinates, so a given field always paints the same colour.
+ * Maps one ground cell to a value in [0, 1). Depends only on the
+ * cell coordinates, which is why a field never changes colour.
  */
-export function hashCell(col, row) {
-  let mixed =
-    Math.imul(col | 0, 374761393) ^ Math.imul(row | 0, 668265263);
-  mixed = Math.imul(mixed ^ (mixed >>> 13), 1274126177);
-  return ((mixed ^ (mixed >>> 16)) >>> 0) / 4294967296;
+export function hashCell(cellX, cellZ) {
+  let blend =
+    Math.imul(cellX | 0, 374761393) ^ Math.imul(cellZ | 0, 668265263);
+  blend = Math.imul(blend ^ (blend >>> 13), 1274126177);
+  return ((blend ^ (blend >>> 16)) >>> 0) / 0x100000000;
 }
 
 /**
- * Smooth one-dimensional value noise built on the cell hash. River
- * bends and rolling hill profiles sample this curve.
+ * Smooth 1-D value noise over the cell hash; river bends and the
+ * rolling hill silhouettes both sample this curve.
  */
-export function noise1(position, channel = 0) {
-  const whole = Math.floor(position);
-  const frac = position - whole;
-  const left = hashCell(whole, channel);
-  const right = hashCell(whole + 1, channel);
-  const blend = frac * frac * (3 - 2 * frac);
-  return left + (right - left) * blend;
+export function noise1(at, lane = 0) {
+  const base = Math.floor(at);
+  const part = at - base;
+  const lo = hashCell(base, lane);
+  const hi = hashCell(base + 1, lane);
+  const ease = part * part * (3 - 2 * part);
+  return lo + (hi - lo) * ease;
 }
 
-/** Keep a number inside a closed range. Used all over the game. */
-export function clamp(input, low, high) {
-  if (input < low) return low;
-  if (input > high) return high;
-  return input;
+/** Pins a value inside a closed interval; used across the game. */
+export function clamp(value, floor, ceil) {
+  if (value < floor) return floor;
+  return value > ceil ? ceil : value;
 }
 
-/** Straight-line blend between two numbers. */
-export function lerp(from, to, amount) {
-  return from + (to - from) * amount;
+/** Linear interpolation between two numbers. */
+export function lerp(start, end, t) {
+  return start + (end - start) * t;
 }

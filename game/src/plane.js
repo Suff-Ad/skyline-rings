@@ -2,410 +2,387 @@
 //
 // The player's plane from the chase camera — a built-looking
 // propeller plane with stripes, glass and navigation lights — the
-// cockpit frame for the in-seat view, and the small traffic planes.
-// Everything is vector shapes drawn fresh each frame, so banking
-// and the spinning propeller are real animation, never sprites.
+// cockpit frame for the in-seat view, and the small traffic
+// planes. Everything is vector shapes drawn fresh each frame, so
+// banking and the spinning propeller are real animation, never
+// sprites.
 
 import { clamp } from './random.js';
 
 /**
- * Paint the player's aircraft for the active view. Chase view puts
- * the plane low-centre, banking against the partly-following
+ * Paint the player's aircraft for the active view. Chase view
+ * puts the plane low-centre, banking against the partly-following
  * camera; cockpit view shows only cowling, propeller blur and the
  * canopy frame.
  */
-export function drawPlayerPlane(ctx, camera, flight, viewName) {
+export function drawPlayerPlane(g, cam, sim, viewName) {
   if (viewName === 'cockpit') {
-    paintCockpit(ctx, camera, flight);
+    drawCockpit(g, cam, sim);
     return;
   }
-  const frameW = camera.width;
-  const frameH = camera.height;
-  const planeX = camera.cx;
-  const planeY = camera.cy + frameH * 0.17 - flight.pitch * frameH * 0.09;
-  const wingspan = frameW * 0.335;
-  ctx.save();
-  ctx.translate(planeX, planeY);
-  ctx.rotate(flight.roll * 0.52);
-  paintChasePlane(ctx, wingspan, flight);
-  ctx.restore();
+  const W = cam.width;
+  const H = cam.height;
+  const px = cam.cx;
+  const py = cam.cy + H * .17 - sim.pitch * H * .09;
+  const span = W * .335;
+  g.save();
+  g.translate(px, py);
+  g.rotate(sim.roll * .52);
+  drawChasePlane(g, span, sim);
+  g.restore();
 }
 
-/** The chase-view plane, centred on the origin, `wingspan` pixels wide. */
-function paintChasePlane(ctx, wingspan, flight) {
+/** The chase-view plane, centred on the origin, `span` pixels wide. */
+function drawChasePlane(g, span, sim) {
   // One unit is one percent of the wingspan.
-  const unit = wingspan / 100;
-  const propSpin = flight.time * (flight.engineOut ? 2.2 : 34);
+  const u = span / 100;
+  const propAngle = sim.time * (sim.engineOut ? 2.2 : 34);
 
   // Main wing: a touch of dihedral, red tips, pale centre section.
-  const wingShade = ctx.createLinearGradient(0, -6 * unit, 0, 7 * unit);
-  wingShade.addColorStop(0, '#f4f7fa');
-  wingShade.addColorStop(0.55, '#c9d4de');
-  wingShade.addColorStop(1, '#93a5b5');
-  ctx.fillStyle = wingShade;
-  ctx.beginPath();
-  ctx.moveTo(-50 * unit, 2.2 * unit);
-  ctx.lineTo(-14 * unit, -3.4 * unit);
-  ctx.lineTo(14 * unit, -3.4 * unit);
-  ctx.lineTo(50 * unit, 2.2 * unit);
-  ctx.lineTo(47 * unit, 6.4 * unit);
-  ctx.lineTo(13 * unit, 2.6 * unit);
-  ctx.lineTo(-13 * unit, 2.6 * unit);
-  ctx.lineTo(-47 * unit, 6.4 * unit);
-  ctx.closePath();
-  ctx.fill();
+  const wingGrad = g.createLinearGradient(0, -6 * u, 0, 7 * u);
+  wingGrad.addColorStop(0, '#f4f7fa');
+  wingGrad.addColorStop(.55, '#c9d4de');
+  wingGrad.addColorStop(1, '#93a5b5');
+  g.fillStyle = wingGrad;
+  g.beginPath();
+  g.moveTo(-50 * u, 2.2 * u);
+  g.lineTo(-14 * u, -3.4 * u);
+  g.lineTo(14 * u, -3.4 * u);
+  g.lineTo(50 * u, 2.2 * u);
+  g.lineTo(47 * u, 6.4 * u);
+  g.lineTo(13 * u, 2.6 * u);
+  g.lineTo(-13 * u, 2.6 * u);
+  g.lineTo(-47 * u, 6.4 * u);
+  g.closePath();
+  g.fill();
 
   // Red tips and the stripes just inboard of them.
-  ctx.fillStyle = '#d23c2e';
-  for (const sideSign of [-1, 1]) {
-    ctx.beginPath();
-    ctx.moveTo(sideSign * 50 * unit, 2.2 * unit);
-    ctx.lineTo(sideSign * 38 * unit, -0.6 * unit);
-    ctx.lineTo(sideSign * 36 * unit, 4.6 * unit);
-    ctx.lineTo(sideSign * 47 * unit, 6.4 * unit);
-    ctx.closePath();
-    ctx.fill();
-    ctx.fillRect(
-      sideSign * 24 * unit - (sideSign > 0 ? 0 : 3.4 * unit),
-      -1.8 * unit,
-      3.4 * unit,
-      6.2 * unit,
-    );
+  g.fillStyle = '#d23c2e';
+  for (const s of [-1, 1]) {
+    g.beginPath();
+    g.moveTo(s * 50 * u, 2.2 * u);
+    g.lineTo(s * 38 * u, -.6 * u);
+    g.lineTo(s * 36 * u, 4.6 * u);
+    g.lineTo(s * 47 * u, 6.4 * u);
+    g.closePath();
+    g.fill();
+    g.fillRect(s * 24 * u - (s > 0 ? 0 : 3.4 * u), -1.8 * u, 3.4 * u, 6.2 * u);
   }
 
   // Aileron hinge lines.
-  ctx.strokeStyle = 'rgba(70,90,110,0.55)';
-  ctx.lineWidth = Math.max(1, unit * 0.5);
-  for (const sideSign of [-1, 1]) {
-    ctx.beginPath();
-    ctx.moveTo(sideSign * 16 * unit, 1.8 * unit);
-    ctx.lineTo(sideSign * 44 * unit, 5.4 * unit);
-    ctx.stroke();
+  g.strokeStyle = 'rgba(70,90,110,0.55)';
+  g.lineWidth = Math.max(1, u * .5);
+  for (const s of [-1, 1]) {
+    g.beginPath();
+    g.moveTo(s * 16 * u, 1.8 * u);
+    g.lineTo(s * 44 * u, 5.4 * u);
+    g.stroke();
   }
 
   // Fuselage: a tapered body running away from the camera, cream
   // over the red cheatline.
-  const bodyShade = ctx.createLinearGradient(-6 * unit, 0, 6 * unit, 0);
-  bodyShade.addColorStop(0, '#b9c6d2');
-  bodyShade.addColorStop(0.35, '#fbfcfd');
-  bodyShade.addColorStop(0.62, '#eef3f7');
-  bodyShade.addColorStop(1, '#9fb2c2');
-  ctx.fillStyle = bodyShade;
-  ctx.beginPath();
-  ctx.moveTo(-5.6 * unit, 9 * unit);
-  ctx.quadraticCurveTo(-6.4 * unit, -6 * unit, -3.4 * unit, -16 * unit);
-  ctx.quadraticCurveTo(0, -19.5 * unit, 3.4 * unit, -16 * unit);
-  ctx.quadraticCurveTo(6.4 * unit, -6 * unit, 5.6 * unit, 9 * unit);
-  ctx.quadraticCurveTo(0, 11.5 * unit, -5.6 * unit, 9 * unit);
-  ctx.closePath();
-  ctx.fill();
+  const bodyGrad = g.createLinearGradient(-6 * u, 0, 6 * u, 0);
+  bodyGrad.addColorStop(0, '#b9c6d2');
+  bodyGrad.addColorStop(.35, '#fbfcfd');
+  bodyGrad.addColorStop(.62, '#eef3f7');
+  bodyGrad.addColorStop(1, '#9fb2c2');
+  g.fillStyle = bodyGrad;
+  g.beginPath();
+  g.moveTo(-5.6 * u, 9 * u);
+  g.quadraticCurveTo(-6.4 * u, -6 * u, -3.4 * u, -16 * u);
+  g.quadraticCurveTo(0, -19.5 * u, 3.4 * u, -16 * u);
+  g.quadraticCurveTo(6.4 * u, -6 * u, 5.6 * u, 9 * u);
+  g.quadraticCurveTo(0, 11.5 * u, -5.6 * u, 9 * u);
+  g.closePath();
+  g.fill();
 
-  ctx.fillStyle = '#d23c2e';
-  ctx.beginPath();
-  ctx.moveTo(-5.9 * unit, 2 * unit);
-  ctx.quadraticCurveTo(0, 0.2 * unit, 5.9 * unit, 2 * unit);
-  ctx.lineTo(5.7 * unit, 4.4 * unit);
-  ctx.quadraticCurveTo(0, 2.8 * unit, -5.7 * unit, 4.4 * unit);
-  ctx.closePath();
-  ctx.fill();
+  g.fillStyle = '#d23c2e';
+  g.beginPath();
+  g.moveTo(-5.9 * u, 2 * u);
+  g.quadraticCurveTo(0, .2 * u, 5.9 * u, 2 * u);
+  g.lineTo(5.7 * u, 4.4 * u);
+  g.quadraticCurveTo(0, 2.8 * u, -5.7 * u, 4.4 * u);
+  g.closePath();
+  g.fill();
 
   // Canopy glass with a sky glint on it.
-  const glassShade = ctx.createLinearGradient(0, -16 * unit, 0, -4 * unit);
-  glassShade.addColorStop(0, '#bfe6ff');
-  glassShade.addColorStop(0.5, '#4d87b8');
-  glassShade.addColorStop(1, '#274b6e');
-  ctx.fillStyle = glassShade;
-  ctx.beginPath();
-  ctx.moveTo(-3.5 * unit, -4.5 * unit);
-  ctx.quadraticCurveTo(-3.8 * unit, -13 * unit, 0, -15.6 * unit);
-  ctx.quadraticCurveTo(3.8 * unit, -13 * unit, 3.5 * unit, -4.5 * unit);
-  ctx.quadraticCurveTo(0, -2.6 * unit, -3.5 * unit, -4.5 * unit);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = 'rgba(255,255,255,0.75)';
-  ctx.beginPath();
-  ctx.ellipse(-1.3 * unit, -11.5 * unit, 1.1 * unit, 2.6 * unit, 0.3, 0, Math.PI * 2);
-  ctx.fill();
+  const glassGrad = g.createLinearGradient(0, -16 * u, 0, -4 * u);
+  glassGrad.addColorStop(0, '#bfe6ff');
+  glassGrad.addColorStop(.5, '#4d87b8');
+  glassGrad.addColorStop(1, '#274b6e');
+  g.fillStyle = glassGrad;
+  g.beginPath();
+  g.moveTo(-3.5 * u, -4.5 * u);
+  g.quadraticCurveTo(-3.8 * u, -13 * u, 0, -15.6 * u);
+  g.quadraticCurveTo(3.8 * u, -13 * u, 3.5 * u, -4.5 * u);
+  g.quadraticCurveTo(0, -2.6 * u, -3.5 * u, -4.5 * u);
+  g.closePath();
+  g.fill();
+  g.fillStyle = 'rgba(255,255,255,0.75)';
+  g.beginPath();
+  g.ellipse(-1.3 * u, -11.5 * u, 1.1 * u, 2.6 * u, .3, 0, Math.PI * 2);
+  g.fill();
 
   // Tailplane and fin, with the registration band across the fin.
-  ctx.fillStyle = '#d7e1ea';
-  ctx.beginPath();
-  ctx.moveTo(-17 * unit, 10.6 * unit);
-  ctx.lineTo(17 * unit, 10.6 * unit);
-  ctx.lineTo(14.5 * unit, 13.4 * unit);
-  ctx.lineTo(-14.5 * unit, 13.4 * unit);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = '#d23c2e';
-  ctx.beginPath();
-  ctx.moveTo(-1.6 * unit, 12.6 * unit);
-  ctx.lineTo(-1.2 * unit, 3.4 * unit);
-  ctx.quadraticCurveTo(0, 1.6 * unit, 1.2 * unit, 3.4 * unit);
-  ctx.lineTo(1.6 * unit, 12.6 * unit);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = '#f4f7fa';
-  ctx.fillRect(-1.5 * unit, 7.4 * unit, 3 * unit, 1.7 * unit);
+  g.fillStyle = '#d7e1ea';
+  g.beginPath();
+  g.moveTo(-17 * u, 10.6 * u);
+  g.lineTo(17 * u, 10.6 * u);
+  g.lineTo(14.5 * u, 13.4 * u);
+  g.lineTo(-14.5 * u, 13.4 * u);
+  g.closePath();
+  g.fill();
+  g.fillStyle = '#d23c2e';
+  g.beginPath();
+  g.moveTo(-1.6 * u, 12.6 * u);
+  g.lineTo(-1.2 * u, 3.4 * u);
+  g.quadraticCurveTo(0, 1.6 * u, 1.2 * u, 3.4 * u);
+  g.lineTo(1.6 * u, 12.6 * u);
+  g.closePath();
+  g.fill();
+  g.fillStyle = '#f4f7fa';
+  g.fillRect(-1.5 * u, 7.4 * u, 3 * u, 1.7 * u);
 
   // Propeller blur at the nose: a translucent disc, two ghost blades.
-  ctx.save();
-  ctx.translate(0, -17.5 * unit);
-  ctx.fillStyle = 'rgba(40,48,58,0.16)';
-  ctx.beginPath();
-  ctx.ellipse(0, 0, 13 * unit, 2.6 * unit, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(30,38,48,0.5)';
-  ctx.lineWidth = Math.max(1.2, unit * 0.8);
+  g.save();
+  g.translate(0, -17.5 * u);
+  g.fillStyle = 'rgba(40,48,58,0.16)';
+  g.beginPath();
+  g.ellipse(0, 0, 13 * u, 2.6 * u, 0, 0, Math.PI * 2);
+  g.fill();
+  g.strokeStyle = 'rgba(30,38,48,0.5)';
+  g.lineWidth = Math.max(1.2, u * .8);
   for (const phase of [0, Math.PI]) {
-    const bladeAngle = propSpin + phase;
-    ctx.beginPath();
-    ctx.moveTo(Math.cos(bladeAngle) * -12.4 * unit, Math.sin(bladeAngle) * -2.2 * unit);
-    ctx.lineTo(Math.cos(bladeAngle) * 12.4 * unit, Math.sin(bladeAngle) * 2.2 * unit);
-    ctx.stroke();
+    const blade = propAngle + phase;
+    g.beginPath();
+    g.moveTo(Math.cos(blade) * -12.4 * u, Math.sin(blade) * -2.2 * u);
+    g.lineTo(Math.cos(blade) * 12.4 * u, Math.sin(blade) * 2.2 * u);
+    g.stroke();
   }
-  ctx.restore();
+  g.restore();
 
   // Navigation lights: red to port, green to starboard, and a
   // white tail strobe that blinks.
-  const strobeOn = Math.sin(flight.time * 6) > 0.55;
-  paintNavLight(ctx, -49 * unit, 3.4 * unit, '#ff4b3e', unit);
-  paintNavLight(ctx, 49 * unit, 3.4 * unit, '#39e07a', unit);
-  if (strobeOn) paintNavLight(ctx, 0, 12.4 * unit, '#ffffff', unit * 1.15);
+  const strobeOn = Math.sin(sim.time * 6) > .55;
+  drawNavLight(g, -49 * u, 3.4 * u, '#ff4b3e', u);
+  drawNavLight(g, 49 * u, 3.4 * u, '#39e07a', u);
+  if (strobeOn) drawNavLight(g, 0, 12.4 * u, '#ffffff', u * 1.15);
 
   // Built details: panel seams across the fuselage.
-  ctx.strokeStyle = 'rgba(80,100,120,0.4)';
-  ctx.lineWidth = Math.max(0.8, unit * 0.4);
-  for (const seamY of [-8 * unit, -1 * unit]) {
-    ctx.beginPath();
-    ctx.moveTo(-5.4 * unit, seamY);
-    ctx.quadraticCurveTo(0, seamY - 1.2 * unit, 5.4 * unit, seamY);
-    ctx.stroke();
+  g.strokeStyle = 'rgba(80,100,120,0.4)';
+  g.lineWidth = Math.max(.8, u * .4);
+  for (const seamY of [-8 * u, -1 * u]) {
+    g.beginPath();
+    g.moveTo(-5.4 * u, seamY);
+    g.quadraticCurveTo(0, seamY - 1.2 * u, 5.4 * u, seamY);
+    g.stroke();
   }
 
   // Antenna mast and the wire running back to the fin.
-  ctx.strokeStyle = 'rgba(40,52,66,0.8)';
-  ctx.lineWidth = Math.max(0.8, unit * 0.45);
-  ctx.beginPath();
-  ctx.moveTo(0, -3.4 * unit);
-  ctx.lineTo(0, -6.4 * unit);
-  ctx.stroke();
-  ctx.strokeStyle = 'rgba(40,52,66,0.45)';
-  ctx.lineWidth = Math.max(0.6, unit * 0.3);
-  ctx.beginPath();
-  ctx.moveTo(0, -6.4 * unit);
-  ctx.lineTo(0, 3.2 * unit);
-  ctx.stroke();
+  g.strokeStyle = 'rgba(40,52,66,0.8)';
+  g.lineWidth = Math.max(.8, u * .45);
+  g.beginPath();
+  g.moveTo(0, -3.4 * u);
+  g.lineTo(0, -6.4 * u);
+  g.stroke();
+  g.strokeStyle = 'rgba(40,52,66,0.45)';
+  g.lineWidth = Math.max(.6, u * .3);
+  g.beginPath();
+  g.moveTo(0, -6.4 * u);
+  g.lineTo(0, 3.2 * u);
+  g.stroke();
 
   // Fixed gear legs and wheels.
-  ctx.fillStyle = '#39434e';
-  for (const sideSign of [-1, 1]) {
-    ctx.fillRect(sideSign * 7.4 * unit - 0.5 * unit, 5.2 * unit, 1 * unit, 3.4 * unit);
-    ctx.beginPath();
-    ctx.ellipse(sideSign * 7.4 * unit, 9.4 * unit, 1.5 * unit, 1 * unit, 0, 0, Math.PI * 2);
-    ctx.fill();
+  g.fillStyle = '#39434e';
+  for (const s of [-1, 1]) {
+    g.fillRect(s * 7.4 * u - .5 * u, 5.2 * u, 1 * u, 3.4 * u);
+    g.beginPath();
+    g.ellipse(s * 7.4 * u, 9.4 * u, 1.5 * u, 1 * u, 0, 0, Math.PI * 2);
+    g.fill();
   }
 
   // Registration on the rear fuselage.
-  ctx.fillStyle = 'rgba(39,75,110,0.85)';
-  ctx.font = `700 ${2.6 * unit}px system-ui, sans-serif`;
-  ctx.textAlign = 'center';
-  ctx.fillText('SR-36', 0, 8.2 * unit);
+  g.fillStyle = 'rgba(39,75,110,0.85)';
+  g.font = `700 ${2.6 * u}px system-ui, sans-serif`;
+  g.textAlign = 'center';
+  g.fillText('SR-36', 0, 8.2 * u);
 
   // Wingtip vapour streaming off a wing that is working hard.
-  if (Math.abs(flight.roll) > 0.5) {
-    const vapourStrength = (Math.abs(flight.roll) - 0.5) / 0.65;
-    ctx.strokeStyle = `rgba(255,255,255,${0.16 + vapourStrength * 0.3})`;
-    ctx.lineCap = 'round';
-    for (const sideSign of [-1, 1]) {
-      for (let wisp = 0; wisp < 3; wisp += 1) {
-        const phase = (flight.time * 2.4 + wisp / 3) % 1;
-        ctx.lineWidth = (0.7 + phase * 1.8) * unit;
-        ctx.beginPath();
-        ctx.moveTo(sideSign * 49 * unit, 3.4 * unit);
-        ctx.quadraticCurveTo(
-          sideSign * (49 + phase * 7) * unit,
-          (3.4 + phase * 6) * unit,
-          sideSign * (49 + phase * 13) * unit,
-          (3.4 + phase * 13) * unit,
+  if (Math.abs(sim.roll) > .5) {
+    const vapour = (Math.abs(sim.roll) - .5) / .65;
+    g.strokeStyle = `rgba(255,255,255,${.16 + vapour * .3})`;
+    g.lineCap = 'round';
+    for (const s of [-1, 1]) {
+      for (let wisp = 0; wisp < 3; wisp++) {
+        const phase = (sim.time * 2.4 + wisp / 3) % 1;
+        g.lineWidth = (.7 + phase * 1.8) * u;
+        g.beginPath();
+        g.moveTo(s * 49 * u, 3.4 * u);
+        g.quadraticCurveTo(
+          s * (49 + phase * 7) * u,
+          (3.4 + phase * 6) * u,
+          s * (49 + phase * 13) * u,
+          (3.4 + phase * 13) * u,
         );
-        ctx.stroke();
+        g.stroke();
       }
     }
   }
 
   // Exhaust shimmer drifting under the cowling at power.
-  if (!flight.engineOut && flight.throttle > 0.25) {
-    ctx.fillStyle = 'rgba(120,130,140,0.35)';
-    for (let puff = 0; puff < 3; puff += 1) {
-      const phase = (flight.time * 3 + puff / 3) % 1;
-      ctx.beginPath();
-      ctx.ellipse(
-        (puff - 1) * 2.4 * unit,
-        12 * unit + phase * 9 * unit,
-        (1.6 + phase * 2.6) * unit,
-        (1 + phase * 1.6) * unit,
-        0,
-        0,
-        Math.PI * 2,
+  if (!sim.engineOut && sim.throttle > .25) {
+    g.fillStyle = 'rgba(120,130,140,0.35)';
+    for (let puff = 0; puff < 3; puff++) {
+      const phase = (sim.time * 3 + puff / 3) % 1;
+      g.beginPath();
+      g.ellipse(
+        (puff - 1) * 2.4 * u,
+        12 * u + phase * 9 * u,
+        (1.6 + phase * 2.6) * u,
+        (1 + phase * 1.6) * u,
+        0, 0, Math.PI * 2,
       );
-      ctx.fill();
+      g.fill();
     }
   }
 }
 
 /** A single glowing navigation light. */
-function paintNavLight(ctx, x, y, colour, unit) {
-  ctx.save();
-  ctx.shadowBlur = 9;
-  ctx.shadowColor = colour;
-  ctx.fillStyle = colour;
-  ctx.beginPath();
-  ctx.arc(x, y, Math.max(1.4, unit * 1.05), 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
+function drawNavLight(g, x, y, colour, u) {
+  g.save();
+  g.shadowBlur = 9;
+  g.shadowColor = colour;
+  g.fillStyle = colour;
+  g.beginPath();
+  g.arc(x, y, Math.max(1.4, u * 1.05), 0, Math.PI * 2);
+  g.fill();
+  g.restore();
 }
 
 /**
  * The cockpit frame: glareshield and instrument coaming along the
- * bottom, canopy pillars at the edges, cowling and propeller blur
- * ahead. The lit instruments are drawn by the HUD module on top.
+ * bottom, canopy pillars at the edges, cowling and propeller
+ * blur ahead. The lit instruments are drawn by the HUD module on
+ * top.
  */
-function paintCockpit(ctx, camera, flight) {
-  const frameW = camera.width;
-  const frameH = camera.height;
+function drawCockpit(g, cam, sim) {
+  const W = cam.width;
+  const H = cam.height;
 
   // Propeller blur and cowling, kept low so the course stays visible.
-  const propSpin = flight.time * (flight.engineOut ? 2.2 : 34);
-  ctx.fillStyle = 'rgba(35,42,52,0.10)';
-  ctx.beginPath();
-  ctx.ellipse(camera.cx, frameH * 0.64, frameW * 0.115, frameH * 0.115, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(25,32,42,0.2)';
-  ctx.lineWidth = Math.max(2, frameH * 0.004);
+  const propAngle = sim.time * (sim.engineOut ? 2.2 : 34);
+  g.fillStyle = 'rgba(35,42,52,0.10)';
+  g.beginPath();
+  g.ellipse(cam.cx, H * .64, W * .115, H * .115, 0, 0, Math.PI * 2);
+  g.fill();
+  g.strokeStyle = 'rgba(25,32,42,0.2)';
+  g.lineWidth = Math.max(2, H * .004);
   for (const phase of [0, Math.PI]) {
-    const bladeAngle = propSpin + phase;
-    ctx.beginPath();
-    ctx.moveTo(
-      camera.cx - Math.cos(bladeAngle) * frameW * 0.078,
-      frameH * 0.64 - Math.sin(bladeAngle) * frameH * 0.078,
-    );
-    ctx.lineTo(
-      camera.cx + Math.cos(bladeAngle) * frameW * 0.078,
-      frameH * 0.64 + Math.sin(bladeAngle) * frameH * 0.078,
-    );
-    ctx.stroke();
+    const blade = propAngle + phase;
+    g.beginPath();
+    g.moveTo(cam.cx - Math.cos(blade) * W * .078, H * .64 - Math.sin(blade) * H * .078);
+    g.lineTo(cam.cx + Math.cos(blade) * W * .078, H * .64 + Math.sin(blade) * H * .078);
+    g.stroke();
   }
-  const cowlShade = ctx.createLinearGradient(0, frameH * 0.7, 0, frameH * 0.88);
-  cowlShade.addColorStop(0, '#e8eef4');
-  cowlShade.addColorStop(1, '#8fa3b5');
-  ctx.fillStyle = cowlShade;
-  ctx.beginPath();
-  ctx.moveTo(camera.cx - frameW * 0.068, frameH * 0.88);
-  ctx.quadraticCurveTo(camera.cx - frameW * 0.055, frameH * 0.73, camera.cx, frameH * 0.705);
-  ctx.quadraticCurveTo(camera.cx + frameW * 0.055, frameH * 0.73, camera.cx + frameW * 0.068, frameH * 0.88);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = '#d23c2e';
-  ctx.fillRect(camera.cx - frameW * 0.068, frameH * 0.825, frameW * 0.136, frameH * 0.014);
+  const cowlGrad = g.createLinearGradient(0, H * .7, 0, H * .88);
+  cowlGrad.addColorStop(0, '#e8eef4');
+  cowlGrad.addColorStop(1, '#8fa3b5');
+  g.fillStyle = cowlGrad;
+  g.beginPath();
+  g.moveTo(cam.cx - W * .068, H * .88);
+  g.quadraticCurveTo(cam.cx - W * .055, H * .73, cam.cx, H * .705);
+  g.quadraticCurveTo(cam.cx + W * .055, H * .73, cam.cx + W * .068, H * .88);
+  g.closePath();
+  g.fill();
+  g.fillStyle = '#d23c2e';
+  g.fillRect(cam.cx - W * .068, H * .825, W * .136, H * .014);
 
   // Canopy pillars and the header across the top.
-  ctx.fillStyle = '#141c26';
-  ctx.beginPath();
-  ctx.moveTo(0, 0);
-  ctx.lineTo(frameW * 0.045, 0);
-  ctx.lineTo(frameW * 0.085, frameH * 0.8);
-  ctx.lineTo(0, frameH);
-  ctx.closePath();
-  ctx.fill();
-  ctx.beginPath();
-  ctx.moveTo(frameW, 0);
-  ctx.lineTo(frameW * 0.955, 0);
-  ctx.lineTo(frameW * 0.915, frameH * 0.8);
-  ctx.lineTo(frameW, frameH);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillRect(0, 0, frameW, frameH * 0.035);
+  g.fillStyle = '#141c26';
+  g.beginPath();
+  g.moveTo(0, 0);
+  g.lineTo(W * .045, 0);
+  g.lineTo(W * .085, H * .8);
+  g.lineTo(0, H);
+  g.closePath();
+  g.fill();
+  g.beginPath();
+  g.moveTo(W, 0);
+  g.lineTo(W * .955, 0);
+  g.lineTo(W * .915, H * .8);
+  g.lineTo(W, H);
+  g.closePath();
+  g.fill();
+  g.fillRect(0, 0, W, H * .035);
 
   // Glareshield sweeping across the bottom of the frame.
-  const shieldShade = ctx.createLinearGradient(0, frameH * 0.8, 0, frameH);
-  shieldShade.addColorStop(0, '#1d2733');
-  shieldShade.addColorStop(1, '#0a1018');
-  ctx.fillStyle = shieldShade;
-  ctx.beginPath();
-  ctx.moveTo(0, frameH);
-  ctx.lineTo(0, frameH * 0.9);
-  ctx.quadraticCurveTo(camera.cx, frameH * 0.82, frameW, frameH * 0.9);
-  ctx.lineTo(frameW, frameH);
-  ctx.closePath();
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(140,190,220,0.35)';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(0, frameH * 0.9);
-  ctx.quadraticCurveTo(camera.cx, frameH * 0.82, frameW, frameH * 0.9);
-  ctx.stroke();
+  const shieldGrad = g.createLinearGradient(0, H * .8, 0, H);
+  shieldGrad.addColorStop(0, '#1d2733');
+  shieldGrad.addColorStop(1, '#0a1018');
+  g.fillStyle = shieldGrad;
+  g.beginPath();
+  g.moveTo(0, H);
+  g.lineTo(0, H * .9);
+  g.quadraticCurveTo(cam.cx, H * .82, W, H * .9);
+  g.lineTo(W, H);
+  g.closePath();
+  g.fill();
+  g.strokeStyle = 'rgba(140,190,220,0.35)';
+  g.lineWidth = 1.5;
+  g.beginPath();
+  g.moveTo(0, H * .9);
+  g.quadraticCurveTo(cam.cx, H * .82, W, H * .9);
+  g.stroke();
 
-  paintInstrumentPanel(ctx, camera, flight);
+  drawInstrumentPanel(g, cam, sim);
 
   // A faint reflection sweeping across the canopy glass.
-  const sheenShade = ctx.createLinearGradient(0, 0, frameW, frameH * 0.5);
-  sheenShade.addColorStop(0.32, 'rgba(255,255,255,0)');
-  sheenShade.addColorStop(0.45, 'rgba(255,255,255,0.05)');
-  sheenShade.addColorStop(0.58, 'rgba(255,255,255,0)');
-  ctx.fillStyle = sheenShade;
-  ctx.fillRect(0, 0, frameW, frameH * 0.6);
+  const sheenGrad = g.createLinearGradient(0, 0, W, H * .5);
+  sheenGrad.addColorStop(.32, 'rgba(255,255,255,0)');
+  sheenGrad.addColorStop(.45, 'rgba(255,255,255,0.05)');
+  sheenGrad.addColorStop(.58, 'rgba(255,255,255,0)');
+  g.fillStyle = sheenGrad;
+  g.fillRect(0, 0, W, H * .6);
 }
 
 /** One round gauge: bezel, tick ring, needle and a small label. */
-function paintGauge(ctx, centreX, centreY, radius, fraction, label, needleColour = '#ffd35e') {
-  ctx.fillStyle = '#0b141d';
-  ctx.strokeStyle = 'rgba(150,180,200,0.55)';
-  ctx.lineWidth = 1.6;
-  ctx.beginPath();
-  ctx.arc(centreX, centreY, radius, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.stroke();
+function drawGauge(g, cx, cy, r, fraction, label, needleColour = '#ffd35e') {
+  g.fillStyle = '#0b141d';
+  g.strokeStyle = 'rgba(150,180,200,0.55)';
+  g.lineWidth = 1.6;
+  g.beginPath();
+  g.arc(cx, cy, r, 0, Math.PI * 2);
+  g.fill();
+  g.stroke();
 
-  ctx.strokeStyle = 'rgba(200,230,245,0.75)';
-  ctx.lineWidth = 1;
-  for (let tick = 0; tick <= 10; tick += 1) {
-    const tickAngle = Math.PI * 0.75 + (tick / 10) * Math.PI * 1.5;
-    const innerRadius = tick % 5 === 0 ? radius * 0.68 : radius * 0.8;
-    ctx.beginPath();
-    ctx.moveTo(
-      centreX + Math.cos(tickAngle) * innerRadius,
-      centreY + Math.sin(tickAngle) * innerRadius,
-    );
-    ctx.lineTo(
-      centreX + Math.cos(tickAngle) * radius * 0.9,
-      centreY + Math.sin(tickAngle) * radius * 0.9,
-    );
-    ctx.stroke();
+  g.strokeStyle = 'rgba(200,230,245,0.75)';
+  g.lineWidth = 1;
+  for (let t = 0; t <= 10; t++) {
+    const tickAngle = Math.PI * .75 + (t / 10) * Math.PI * 1.5;
+    const innerR = t % 5 === 0 ? r * .68 : r * .8;
+    g.beginPath();
+    g.moveTo(cx + Math.cos(tickAngle) * innerR, cy + Math.sin(tickAngle) * innerR);
+    g.lineTo(cx + Math.cos(tickAngle) * r * .9, cy + Math.sin(tickAngle) * r * .9);
+    g.stroke();
   }
 
-  const needleAngle = Math.PI * 0.75 + clamp(fraction, 0, 1) * Math.PI * 1.5;
-  ctx.strokeStyle = needleColour;
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(
-    centreX - Math.cos(needleAngle) * radius * 0.18,
-    centreY - Math.sin(needleAngle) * radius * 0.18,
-  );
-  ctx.lineTo(
-    centreX + Math.cos(needleAngle) * radius * 0.74,
-    centreY + Math.sin(needleAngle) * radius * 0.74,
-  );
-  ctx.stroke();
+  const needleAngle = Math.PI * .75 + clamp(fraction, 0, 1) * Math.PI * 1.5;
+  g.strokeStyle = needleColour;
+  g.lineWidth = 2;
+  g.beginPath();
+  g.moveTo(cx - Math.cos(needleAngle) * r * .18, cy - Math.sin(needleAngle) * r * .18);
+  g.lineTo(cx + Math.cos(needleAngle) * r * .74, cy + Math.sin(needleAngle) * r * .74);
+  g.stroke();
 
-  ctx.fillStyle = '#dfe9f0';
-  ctx.beginPath();
-  ctx.arc(centreX, centreY, radius * 0.11, 0, Math.PI * 2);
-  ctx.fill();
+  g.fillStyle = '#dfe9f0';
+  g.beginPath();
+  g.arc(cx, cy, r * .11, 0, Math.PI * 2);
+  g.fill();
 
-  ctx.fillStyle = 'rgba(190,225,245,0.85)';
-  ctx.font = `600 ${Math.max(7, radius * 0.24)}px system-ui, sans-serif`;
-  ctx.textAlign = 'center';
-  ctx.fillText(label, centreX, centreY + radius * 0.58);
+  g.fillStyle = 'rgba(190,225,245,0.85)';
+  g.font = `600 ${Math.max(7, r * .24)}px system-ui, sans-serif`;
+  g.textAlign = 'center';
+  g.fillText(label, cx, cy + r * .58);
 }
 
 /**
@@ -413,106 +390,87 @@ function paintGauge(ctx, centreX, centreY, radius, fraction, label, needleColour
  * HUD's horizon ball, the yoke horns, and a throttle quadrant
  * whose knob follows the power setting.
  */
-function paintInstrumentPanel(ctx, camera, flight) {
-  const frameW = camera.width;
-  const frameH = camera.height;
-  const gaugeRadius = Math.min(34, frameH * 0.047);
-  const gaugeY = frameH - gaugeRadius - 12;
+function drawInstrumentPanel(g, cam, sim) {
+  const W = cam.width;
+  const H = cam.height;
+  const gaugeR = Math.min(34, H * .047);
+  const gaugeY = H - gaugeR - 12;
 
-  paintGauge(ctx, camera.cx - 325, gaugeY, gaugeRadius, flight.speed / 200, 'KNOTS');
-  paintGauge(
-    ctx,
-    camera.cx - 230,
-    gaugeY,
-    gaugeRadius,
-    ((flight.alt * 3.28084) % 1000) / 1000,
-    'ALT FT',
+  drawGauge(g, cam.cx - 325, gaugeY, gaugeR, sim.speed / 200, 'KNOTS');
+  drawGauge(g, cam.cx - 230, gaugeY, gaugeR, ((sim.alt * 3.28084) % 1000) / 1000, 'ALT FT');
+  drawGauge(
+    g, cam.cx + 230, gaugeY, gaugeR,
+    .5 + clamp((sim.climbRate || 0) / 12, -.5, .5), 'V/S', '#7df3c8',
   );
-  paintGauge(
-    ctx,
-    camera.cx + 230,
-    gaugeY,
-    gaugeRadius,
-    0.5 + clamp((flight.climbRate || 0) / 12, -0.5, 0.5),
-    'V/S',
-    '#7df3c8',
-  );
-  paintGauge(
-    ctx,
-    camera.cx + 325,
-    gaugeY,
-    gaugeRadius,
-    flight.fuel / flight.mission.fuel,
-    'FUEL',
-    flight.fuel < 15 ? '#ff5d5d' : '#ffc857',
+  drawGauge(
+    g, cam.cx + 325, gaugeY, gaugeR,
+    sim.fuel / sim.mission.fuel, 'FUEL', sim.fuel < 15 ? '#ff5d5d' : '#ffc857',
   );
 
   // Yoke horns either side of the horizon ball.
-  ctx.strokeStyle = '#05090f';
-  ctx.lineWidth = Math.max(5, frameH * 0.012);
-  ctx.lineCap = 'round';
-  for (const sideSign of [-1, 1]) {
-    ctx.beginPath();
-    ctx.moveTo(camera.cx + sideSign * gaugeRadius * 0.8, frameH + 4);
-    ctx.quadraticCurveTo(
-      camera.cx + sideSign * gaugeRadius * 1.3,
-      frameH - gaugeRadius * 0.55,
-      camera.cx + sideSign * gaugeRadius * 1.95,
-      frameH - gaugeRadius * 0.45,
+  g.strokeStyle = '#05090f';
+  g.lineWidth = Math.max(5, H * .012);
+  g.lineCap = 'round';
+  for (const s of [-1, 1]) {
+    g.beginPath();
+    g.moveTo(cam.cx + s * gaugeR * .8, H + 4);
+    g.quadraticCurveTo(
+      cam.cx + s * gaugeR * 1.3, H - gaugeR * .55,
+      cam.cx + s * gaugeR * 1.95, H - gaugeR * .45,
     );
-    ctx.stroke();
+    g.stroke();
   }
 
   // Throttle quadrant at the right: slot, track and a red knob.
-  const quadrantX = frameW * 0.845;
-  const quadrantY = frameH * 0.9;
-  ctx.fillStyle = '#0b141d';
-  ctx.strokeStyle = 'rgba(150,180,200,0.4)';
-  ctx.lineWidth = 1.2;
-  ctx.beginPath();
-  ctx.roundRect(quadrantX - 13, quadrantY - 8, 26, frameH * 0.085, 6);
-  ctx.fill();
-  ctx.stroke();
-  ctx.strokeStyle = 'rgba(200,230,245,0.5)';
-  ctx.beginPath();
-  ctx.moveTo(quadrantX, quadrantY);
-  ctx.lineTo(quadrantX, quadrantY + frameH * 0.065);
-  ctx.stroke();
-  const knobY = quadrantY + frameH * 0.065 * (1 - flight.throttle);
-  ctx.fillStyle = '#d23c2e';
-  ctx.beginPath();
-  ctx.arc(quadrantX, knobY, 6.5, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = 'rgba(190,225,245,0.85)';
-  ctx.font = '600 8px system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText('THR', quadrantX, quadrantY + frameH * 0.085 + 4);
+  const quadX = W * .845;
+  const quadY = H * .9;
+  g.fillStyle = '#0b141d';
+  g.strokeStyle = 'rgba(150,180,200,0.4)';
+  g.lineWidth = 1.2;
+  g.beginPath();
+  g.roundRect(quadX - 13, quadY - 8, 26, H * .085, 6);
+  g.fill();
+  g.stroke();
+  g.strokeStyle = 'rgba(200,230,245,0.5)';
+  g.beginPath();
+  g.moveTo(quadX, quadY);
+  g.lineTo(quadX, quadY + H * .065);
+  g.stroke();
+  const knobY = quadY + H * .065 * (1 - sim.throttle);
+  g.fillStyle = '#d23c2e';
+  g.beginPath();
+  g.arc(quadX, knobY, 6.5, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = 'rgba(190,225,245,0.85)';
+  g.font = '600 8px system-ui, sans-serif';
+  g.textAlign = 'center';
+  g.fillText('THR', quadX, quadY + H * .085 + 4);
 
   // The maker's placard riveted at the left of the panel.
-  ctx.fillStyle = 'rgba(200,220,235,0.5)';
-  ctx.font = '700 9px system-ui, sans-serif';
-  ctx.textAlign = 'left';
-  ctx.fillText('SR-36 · SKYLINE RINGS', 182, frameH - 16);
+  g.fillStyle = 'rgba(200,220,235,0.5)';
+  g.font = '700 9px system-ui, sans-serif';
+  g.textAlign = 'left';
+  g.fillText('SR-36 · SKYLINE RINGS', 182, H - 16);
 }
 
 /** A distant traffic plane: a banked silhouette with a coloured wing. */
-export function drawTrafficPlane(ctx, x, y, size, bank, colour) {
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.rotate(bank);
-  ctx.fillStyle = colour;
-  ctx.beginPath();
-  ctx.moveTo(-size, size * 0.12);
-  ctx.lineTo(-size * 0.12, -size * 0.14);
-  ctx.lineTo(size * 0.12, -size * 0.14);
-  ctx.lineTo(size, size * 0.12);
-  ctx.lineTo(size * 0.86, size * 0.3);
-  ctx.lineTo(-size * 0.86, size * 0.3);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = '#eef3f7';
-  ctx.beginPath();
-  ctx.ellipse(0, size * 0.05, size * 0.16, size * 0.42, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
+export function drawTrafficPlane(g, x, y, size, bank, colour) {
+  g.save();
+  g.translate(x, y);
+  g.rotate(bank);
+  g.fillStyle = colour;
+  g.beginPath();
+  g.moveTo(-size, size * .12);
+  g.lineTo(-size * .12, -size * .14);
+  g.lineTo(size * .12, -size * .14);
+  g.lineTo(size, size * .12);
+  g.lineTo(size * .86, size * .3);
+  g.lineTo(-size * .86, size * .3);
+  g.closePath();
+  g.fill();
+  g.fillStyle = '#eef3f7';
+  g.beginPath();
+  g.ellipse(0, size * .05, size * .16, size * .42, 0, 0, Math.PI * 2);
+  g.fill();
+  g.restore();
 }
