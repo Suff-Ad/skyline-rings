@@ -1,40 +1,48 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Skyline Rings — a valley flight game</title>
-    <style>
-      /* Full-window canvas; the page itself never scrolls. */
-      html, body {
-        height: 100%;
-        margin: 0;
-        overflow: hidden;
-        background: #0b1626;
-      }
-      #game {
-        display: block;
-        position: fixed;
-        inset: 0;
-        width: 100%;
-        height: 100%;
-        cursor: crosshair;
-        touch-action: none;
-      }
-      /* Status line for screen readers, hidden from the layout. */
-      #status {
-        position: absolute;
-        overflow: hidden;
-        width: 1px;
-        height: 1px;
-        white-space: nowrap;
-        clip-path: inset(50%);
-      }
-    </style>
-  </head>
-  <body>
-    <canvas id="game" aria-label="Skyline Rings: fly the plane through the glowing rings and land on the runway"></canvas>
-    <p id="status" role="status" aria-live="polite"></p>
-    <script type="module" src="./src/main.js"></script>
-  </body>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Skyline Rings — a valley flight game</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #0a1620;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    font-family: "Trebuchet MS", "Segoe UI", system-ui, sans-serif;
+    color: #cfe8f2;
+  }
+  canvas {
+    display: block;
+    width: min(1280px, 100vw);
+    height: auto;
+    aspect-ratio: 16 / 9;
+    background: #79b5ee;
+    box-shadow: 0 18px 60px rgba(0, 0, 0, 0.55);
+    border-radius: 6px;
+  }
+  .strip {
+    margin-top: 10px;
+    font-size: 13px;
+    letter-spacing: 0.04em;
+    color: #8fb6c6;
+    text-align: center;
+    padding: 0 12px;
+  }
+  .strip b { color: #eafcff; font-weight: 600; }
+</style>
+</head>
+<body>
+<canvas id="stage" width="1280" height="720"></canvas>
+<p class="strip">
+  <b>Skyline Rings</b> — thread the rings, mind the fuel, grease the landing.
+  Arrows/WASD steer · R/F throttle · Shift boost · C cockpit · P pause · M mute · Enter start
+</p>
+<script type="module" src="./src/main.js"></script>
+</body>
 </html>

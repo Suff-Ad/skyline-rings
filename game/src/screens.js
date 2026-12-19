@@ -1,331 +1,235 @@
-// The screens around the flying.
+// The words around the flying: title, briefing, debrief, pause, help.
 //
-// The title with its mission cards, the pause and help overlays,
-// and the two ways a sortie can end: the crash report and the
-// landing debrief. Each one draws over the live scene — behind
-// the title, the valley keeps flying on autopilot.
+// Each screen is a painter over whatever the renderer already put
+// on the canvas — the title floats over a live golden-hour valley,
+// the debrief over the frozen final frame. Panels share one visual
+// language: dark glass, cyan edge, amber for the thing that matters.
 
-import { HUD, MISSIONS } from './config.js';
+import { HUD, MISSIONS, SCORING } from './config.js';
 
-const FONT_STACK = 'system-ui, "Segoe UI", sans-serif';
+const W = 1280;
+const H = 720;
 
-/** A translucent dark wash so overlay text reads over the bright valley. */
-function washScene(g, strength = .42) {
-  g.fillStyle = `rgba(6, 14, 24, ${strength})`;
-  g.fillRect(0, 0, g.canvas.width, g.canvas.height);
+function glass(ctx, x, y, w, h, edge = HUD.panelEdge) {
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, 12);
+  ctx.fillStyle = 'rgba(6, 18, 24, 0.84)';
+  ctx.fill();
+  ctx.strokeStyle = edge;
+  ctx.lineWidth = 1.8;
+  ctx.stroke();
 }
 
-/** A panel with a softly lit edge. */
-function drawPanel(g, x, y, w, h) {
-  g.fillStyle = 'rgba(7, 20, 30, 0.88)';
-  g.strokeStyle = HUD.panelEdge;
-  g.lineWidth = 1.4;
-  g.beginPath();
-  g.roundRect(x, y, w, h, 14);
-  g.fill();
-  g.stroke();
+function text(ctx, str, x, y, size, colour, align = 'left', weight = 'bold') {
+  ctx.font = `${weight} ${size}px "Trebuchet MS", sans-serif`;
+  ctx.fillStyle = colour;
+  ctx.textAlign = align;
+  ctx.fillText(str, x, y);
 }
 
-/** The winged roundel and wordmark, drawn as vector shapes and type. */
-function drawLogo(g, centreX, topY, scale) {
-  g.save();
-  g.translate(centreX, topY);
-  g.scale(scale, scale);
-
-  // Roundel with wings through it.
-  g.strokeStyle = HUD.amber;
-  g.lineWidth = 3;
-  g.beginPath();
-  g.arc(0, 0, 21, 0, Math.PI * 2);
-  g.stroke();
-
-  g.fillStyle = '#eef3f7';
-  g.beginPath();
-  g.moveTo(-58, 4);
-  g.lineTo(-14, -3);
-  g.lineTo(14, -3);
-  g.lineTo(58, 4);
-  g.lineTo(52, 9);
-  g.lineTo(-52, 9);
-  g.closePath();
-  g.fill();
-
-  g.fillStyle = '#d23c2e';
-  g.fillRect(-58, 4, 12, 5);
-  g.fillRect(46, 4, 12, 5);
-  g.restore();
-
-  g.textAlign = 'center';
-  g.fillStyle = '#ffffff';
-  g.font = `800 ${44 * scale}px ${FONT_STACK}`;
-  g.shadowColor = 'rgba(0,0,0,0.45)';
-  g.shadowBlur = 10;
-  g.fillText('SKYLINE RINGS', centreX, topY + 62 * scale);
-  g.shadowBlur = 0;
-
-  g.fillStyle = HUD.lit;
-  g.font = `600 ${15 * scale}px ${FONT_STACK}`;
-  g.fillText('Thread the rings. Mind the fuel. Grease the landing.', centreX, topY + 88 * scale);
-}
-
-/** One mission card: name, brief, course facts and the best score so far. */
-function drawMissionCard(g, mission, x, y, w, selected, best) {
-  g.fillStyle = selected ? 'rgba(18, 52, 66, 0.95)' : 'rgba(7, 20, 30, 0.85)';
-  g.strokeStyle = selected ? HUD.amber : HUD.panelEdge;
-  g.lineWidth = selected ? 2.2 : 1.2;
-  g.beginPath();
-  g.roundRect(x, y, w, 118, 12);
-  g.fill();
-  g.stroke();
-
-  g.textAlign = 'left';
-  g.fillStyle = HUD.amber;
-  g.font = `800 13px ${FONT_STACK}`;
-  g.fillText(`MISSION ${mission.id}`, x + 14, y + 24);
-
-  g.fillStyle = '#ffffff';
-  g.font = `700 19px ${FONT_STACK}`;
-  g.fillText(mission.name, x + 14, y + 48);
-
-  g.fillStyle = 'rgba(234,252,255,0.85)';
-  g.font = `400 12.5px ${FONT_STACK}`;
-  wrapText(g, mission.brief, x + 14, y + 68, w - 28, 16);
-
-  const parText = `${Math.floor(mission.parSeconds / 60)}:${String(mission.parSeconds % 60).padStart(2, '0')}`;
-  let windText;
-  if (mission.wind === 0) windText = 'calm air';
-  else if (mission.wind < 4) windText = 'light crosswind';
-  else windText = 'gusting crosswind';
-  g.fillStyle = HUD.lit;
-  g.font = `600 12px ${FONT_STACK}`;
-  g.fillText(
-    `${mission.ringCount} rings · fuel ${mission.fuel} · par ${parText} · ${windText}${best ? ` · best ${best}` : ''}`,
-    x + 14,
-    y + 106,
-  );
-}
-
-/** Simple word wrap for the short mission briefs. */
-function wrapText(g, text, x, y, maxWidth, lineHeight) {
-  const words = text.split(' ');
+function wrap(ctx, str, x, y, maxWidth, size, colour, lineHeight = 22) {
+  ctx.font = `${size}px "Trebuchet MS", sans-serif`;
+  ctx.fillStyle = colour;
+  ctx.textAlign = 'left';
+  const words = str.split(' ');
   let line = '';
-  let lineY = y;
+  let cy = y;
   for (const word of words) {
-    const candidate = line ? `${line} ${word}` : word;
-    if (g.measureText(candidate).width > maxWidth && line) {
-      g.fillText(line, x, lineY);
+    const trial = line ? `${line} ${word}` : word;
+    if (ctx.measureText(trial).width > maxWidth && line) {
+      ctx.fillText(line, x, cy);
       line = word;
-      lineY += lineHeight;
+      cy += lineHeight;
     } else {
-      line = candidate;
+      line = trial;
     }
   }
-  if (line) g.fillText(line, x, lineY);
+  if (line) ctx.fillText(line, x, cy);
+  return cy;
 }
 
-/** The control summary shared by the title and help screens. */
-function drawControlSummary(g, centreX, topY) {
-  g.textAlign = 'center';
-  g.fillStyle = 'rgba(234,252,255,0.92)';
-  g.font = `600 14px ${FONT_STACK}`;
-  g.fillText('Steer: ← → ↑ ↓ or A D W S · or move the mouse', centreX, topY);
-  g.fillText('Throttle: R / F or mouse wheel · Shift: boost · C: cockpit view', centreX, topY + 22);
-  g.fillText('P: pause · M: sound · H: help · Enter: fly', centreX, topY + 44);
+function dim(ctx, alpha = 0.35) {
+  ctx.fillStyle = `rgba(4, 12, 18, ${alpha})`;
+  ctx.fillRect(0, 0, W, H);
 }
 
-/** The title screen: logo, mission cards, controls, launch prompt. */
-export function drawTitle(g, selectedId, bestScores, elapsed) {
-  const W = g.canvas.width;
-  const H = g.canvas.height;
-  washScene(g, .3);
-  drawLogo(g, W / 2, H * .095, Math.min(1.15, W / 1100));
+/**
+ * Title screen: the valley at golden hour behind three mission
+ * cards. `selected` is the highlighted mission index.
+ */
+export function drawTitle(ctx, selected) {
+  const shade = ctx.createLinearGradient(0, 0, 0, H);
+  shade.addColorStop(0, 'rgba(6, 16, 26, 0.42)');
+  shade.addColorStop(0.45, 'rgba(6, 16, 26, 0)');
+  shade.addColorStop(1, 'rgba(6, 16, 26, 0.55)');
+  ctx.fillStyle = shade;
+  ctx.fillRect(0, 0, W, H);
 
-  const cardW = Math.min(300, W * .29);
-  const cardGap = 16;
-  const rowW = cardW * 3 + cardGap * 2;
-  const cardsY = H * .355;
-  for (let i = 0; i < MISSIONS.length; i++) {
-    const mission = MISSIONS[i];
-    drawMissionCard(
-      g,
-      mission,
-      W / 2 - rowW / 2 + i * (cardW + cardGap),
-      cardsY,
-      cardW,
-      mission.id === selectedId,
-      bestScores[mission.id],
-    );
-  }
+  text(ctx, 'SKYLINE RINGS', 56, 104, 64, '#ffffff');
+  text(ctx, 'Thread the rings. Mind the fuel. Grease the landing.', 58, 142, 21, '#ffe2a8', 'left', 'normal');
+  text(ctx, 'A valley flight game in three sorties', 58, 172, 15, 'rgba(234, 252, 255, 0.85)', 'left', 'normal');
 
-  g.textAlign = 'center';
-  g.fillStyle = 'rgba(234,252,255,0.8)';
-  g.font = `600 13px ${FONT_STACK}`;
-  g.fillText('Pick a mission with 1 · 2 · 3 or a click', W / 2, cardsY + 142);
+  // Mission cards along the bottom.
+  const cardW = 372;
+  const cardH = 196;
+  const gap = 26;
+  const totalW = cardW * 3 + gap * 2;
+  const startX = (W - totalW) / 2;
+  const cardY = H - cardH - 74;
+  MISSIONS.forEach((mission, i) => {
+    const x = startX + i * (cardW + gap);
+    const active = i === selected;
+    glass(ctx, x, cardY, cardW, cardH, active ? HUD.amber : HUD.panelEdge);
+    if (active) {
+      ctx.fillStyle = HUD.amber;
+      ctx.fillRect(x + 18, cardY + 16, 54, 5);
+    }
+    text(ctx, `MISSION ${mission.id}`, x + 20, cardY + 46, 13, HUD.litDim);
+    text(ctx, mission.name, x + 20, cardY + 78, 27, HUD.text);
+    wrap(ctx, mission.brief, x + 20, cardY + 106, cardW - 40, 14.5, 'rgba(234, 252, 255, 0.88)', 20);
+    text(ctx, `${mission.ringCount} rings · par ${mission.parSeconds}s`, x + 20, cardY + 160, 14, HUD.lit);
+    text(ctx, mission.wind > 0 ? `crosswind ${mission.wind}` : 'calm air', x + cardW - 20, cardY + 160, 14, HUD.litDim, 'right');
+    text(ctx, active ? 'ENTER — BRIEFING' : `PRESS ${i + 1}`, x + 20, cardY + 184, 12.5, active ? HUD.amber : HUD.litDim);
+  });
 
-  drawControlSummary(g, W / 2, H * .8);
-
-  if (Math.sin(elapsed * 3.2) > -.35) {
-    g.fillStyle = HUD.amber;
-    g.font = `800 22px ${FONT_STACK}`;
-    g.fillText('PRESS ENTER OR CLICK TO FLY', W / 2, H * .925);
-  }
+  text(ctx, '1/2/3 choose mission · ENTER briefing · H help', W / 2, H - 34, 15, 'rgba(234, 252, 255, 0.9)', 'center', 'normal');
 }
 
-/** The pause overlay. */
-export function drawPause(g) {
-  const W = g.canvas.width;
-  const H = g.canvas.height;
-  washScene(g, .5);
-  drawPanel(g, W / 2 - 190, H / 2 - 110, 380, 220);
+/** Pre-flight briefing for one mission. */
+export function drawBrief(ctx, mission) {
+  dim(ctx, 0.45);
+  const w = 680;
+  const h = 470;
+  const x = (W - w) / 2;
+  const y = (H - h) / 2;
+  glass(ctx, x, y, w, h, HUD.amber);
+  text(ctx, `MISSION ${mission.id} — ${mission.name.toUpperCase()}`, x + 36, y + 58, 28, HUD.text);
+  wrap(ctx, mission.brief, x + 36, y + 96, w - 72, 17, 'rgba(234, 252, 255, 0.92)', 24);
 
-  g.textAlign = 'center';
-  g.fillStyle = '#ffffff';
-  g.font = `800 30px ${FONT_STACK}`;
-  g.fillText('PAUSED', W / 2, H / 2 - 56);
-
-  g.fillStyle = 'rgba(234,252,255,0.9)';
-  g.font = `600 15px ${FONT_STACK}`;
-  g.fillText('P or Esc — back to the sky', W / 2, H / 2 - 12);
-  g.fillText('R — restart the sortie', W / 2, H / 2 + 16);
-  g.fillText('Q — quit to the title', W / 2, H / 2 + 44);
-}
-
-/** The help overlay: how a sortie is flown and scored. */
-export function drawHelp(g) {
-  const W = g.canvas.width;
-  const H = g.canvas.height;
-  washScene(g, .55);
-  const panelW = Math.min(620, W * .86);
-  drawPanel(g, W / 2 - panelW / 2, H / 2 - 190, panelW, 380);
-
-  g.textAlign = 'center';
-  g.fillStyle = '#ffffff';
-  g.font = `800 26px ${FONT_STACK}`;
-  g.fillText('HOW TO FLY', W / 2, H / 2 - 148);
-
-  g.textAlign = 'left';
-  g.fillStyle = 'rgba(234,252,255,0.92)';
-  g.font = `400 15px ${FONT_STACK}`;
-  const guidance = [
-    'Fly through the gold ring, then the next. Dead-centre pays a bonus.',
-    'Bank with ← → (or A/D, or the mouse) to turn; climb and dive with ↑ ↓.',
-    'Throttle with R/F or the wheel. Climbing bleeds speed — too slow, you stall.',
-    'Fuel burns with power. Shift boosts, and drinks. Run dry and you glide.',
-    'After the last ring, land on runway 36: slow, wings level, gentle sink.',
-    'A greaser touchdown pays most. Hills, rooftops and hard arrivals end it.',
+  const stats = [
+    ['Rings', `${mission.ringCount} gates, ${mission.ringRadius} m across`],
+    ['Fuel', `${mission.fuel} units — boost drinks it fast`],
+    ['Wind', mission.wind > 0 ? `${mission.wind} m/s gusting crosswind` : 'calm'],
+    ['Par time', `${mission.parSeconds}s (beat it for time bonus)`],
   ];
-  for (let i = 0; i < guidance.length; i++) {
-    g.fillText(guidance[i], W / 2 - panelW / 2 + 28, H / 2 - 104 + i * 27);
+  stats.forEach(([k, v], i) => {
+    const ry = y + 168 + i * 32;
+    text(ctx, k, x + 36, ry, 15, HUD.litDim);
+    text(ctx, v, x + 170, ry, 15, HUD.text, 'left', 'normal');
+  });
+
+  text(ctx, 'HOW IT SCORES', x + 36, y + 322, 14, HUD.amber);
+  const lines = [
+    `Each ring pays ${SCORING.ringBase} plus up to ${SCORING.ringCentreBonus} for threading the middle.`,
+    `Centred passes build a combo (up to ×${SCORING.comboCap}); a sloppy pass or a miss resets it.`,
+    'After the last ring, land on runway 36 — slow, wings level, gentle sink.',
+    'A greaser touchdown is worth the most. The hills and rooftops are not.',
+  ];
+  lines.forEach((line, i) => {
+    text(ctx, line, x + 36, y + 350 + i * 25, 14.5, 'rgba(234, 252, 255, 0.88)', 'left', 'normal');
+  });
+
+  text(ctx, 'ENTER — TAKE OFF', x + 36, y + h - 28, 17, HUD.lit);
+  text(ctx, 'ESC — BACK', x + w - 36, y + h - 28, 15, HUD.litDim, 'right');
+}
+
+/** Post-flight debrief with the full score breakdown. */
+export function drawDebrief(ctx, sim) {
+  dim(ctx, 0.5);
+  const w = 620;
+  const h = 512;
+  const x = (W - w) / 2;
+  const y = (H - h) / 2;
+  const landed = sim.outcome === 'landed';
+  glass(ctx, x, y, w, h, landed ? HUD.lit : HUD.warn);
+
+  if (landed) {
+    text(ctx, `LANDED — ${sim.landingGrade.toUpperCase()}`, x + 36, y + 62, 32, HUD.lit);
+    text(ctx, sim.landingGrade === 'greaser'
+      ? 'Butter. The clubhouse applauds.'
+      : sim.landingGrade === 'firm'
+        ? 'Firm, but the gear held.'
+        : 'Rough — the mechanic sends a bill.', x + 36, y + 94, 16, 'rgba(234, 252, 255, 0.9)', 'left', 'normal');
+  } else {
+    text(ctx, 'SORTIE LOST', x + 36, y + 62, 32, HUD.warn);
+    wrap(ctx, sim.crashReason || 'The flight ended early.', x + 36, y + 94, w - 72, 16, 'rgba(234, 252, 255, 0.9)', 22);
   }
 
-  drawControlSummary(g, W / 2, H / 2 + 96);
+  const passed = sim.rings.filter((r) => r.passed).length;
+  const missed = sim.rings.filter((r) => r.missed).length;
+  text(ctx, `${sim.mission.name} · rings ${passed}/${sim.rings.length} · missed ${missed} · best combo ×${sim.bestCombo}`,
+    x + 36, y + 138, 15, HUD.litDim, 'left', 'normal');
 
-  g.textAlign = 'center';
-  g.fillStyle = HUD.amber;
-  g.font = `700 15px ${FONT_STACK}`;
-  g.fillText('H or Esc — back', W / 2, H / 2 + 162);
-}
-
-/** The crash report: what happened, and the sortie's numbers. */
-export function drawCrash(g, sim) {
-  const W = g.canvas.width;
-  const H = g.canvas.height;
-  washScene(g, .52);
-  drawPanel(g, W / 2 - 250, H / 2 - 180, 500, 360);
-
-  g.textAlign = 'center';
-  g.fillStyle = HUD.warn;
-  g.font = `800 34px ${FONT_STACK}`;
-  g.fillText('SORTIE LOST', W / 2, H / 2 - 126);
-
-  g.fillStyle = 'rgba(234,252,255,0.92)';
-  g.font = `400 16px ${FONT_STACK}`;
-  g.fillText(sim.crashReason, W / 2, H / 2 - 92);
-
-  drawDebriefStats(g, sim, W / 2, H / 2 - 48);
-
-  g.fillStyle = HUD.amber;
-  g.font = `800 18px ${FONT_STACK}`;
-  g.fillText('ENTER — FLY AGAIN · Q — TITLE', W / 2, H / 2 + 148);
-}
-
-/** The landing debrief: grade, score breakdown and what comes next. */
-export function drawLanded(g, sim, best) {
-  const W = g.canvas.width;
-  const H = g.canvas.height;
-  washScene(g, .4);
-  drawPanel(g, W / 2 - 260, H / 2 - 190, 520, 380);
-
-  g.textAlign = 'center';
-  g.fillStyle = HUD.lit;
-  g.font = `800 34px ${FONT_STACK}`;
-  g.fillText('MISSION COMPLETE', W / 2, H / 2 - 134);
-
-  const gradeLines = {
-    greaser: 'A greaser — the passengers applaud.',
-    firm: 'A firm arrival, safely down.',
-    rough: 'Rough, but she is down in one piece.',
-  };
-  g.fillStyle = HUD.amber;
-  g.font = `700 17px ${FONT_STACK}`;
-  g.fillText(gradeLines[sim.landingGrade] || '', W / 2, H / 2 - 100);
-
-  drawDebriefStats(g, sim, W / 2, H / 2 - 58);
-
-  g.fillStyle = 'rgba(234,252,255,0.9)';
-  g.font = `600 14px ${FONT_STACK}`;
-  g.fillText(best ? `Best on this mission: ${best}` : '', W / 2, H / 2 + 132);
-
-  g.fillStyle = HUD.amber;
-  g.font = `800 18px ${FONT_STACK}`;
-  g.fillText('ENTER — FLY AGAIN · Q — TITLE', W / 2, H / 2 + 162);
-}
-
-/** Debrief numbers shared by both endings: score, rings, time, fuel. */
-function drawDebriefStats(g, sim, centreX, topY) {
-  const ringsFlown = sim.rings.filter((ring) => ring.passed).length;
-  const minutes = Math.floor(sim.time / 60);
-  const seconds = Math.floor(sim.time % 60);
-
-  g.textAlign = 'center';
-  g.fillStyle = '#ffffff';
-  g.font = `800 30px ${FONT_STACK}`;
-  g.fillText(`${sim.score}`, centreX, topY + 6);
-
-  g.fillStyle = HUD.litDim;
-  g.font = `600 11px ${FONT_STACK}`;
-  g.fillText('SCORE', centreX, topY + 24);
-
-  g.fillStyle = 'rgba(234,252,255,0.92)';
-  g.font = `600 15px ${FONT_STACK}`;
-  g.fillText(
-    `Rings ${ringsFlown}/${sim.rings.length} · Time ${minutes}:${String(seconds).padStart(2, '0')} · Fuel left ${Math.ceil(sim.fuel)} · Best combo ×${sim.bestCombo || 0}`,
-    centreX,
-    topY + 56,
-  );
-
-  drawScoreBreakdown(g, sim, centreX, topY + 84);
-}
-
-/** The score itemised: what each part of the sortie paid. */
-function drawScoreBreakdown(g, sim, centreX, topY) {
-  const parts = sim.scoreParts || { base: 0, centre: 0, combo: 0, landing: 0, time: 0 };
   const rows = [
-    ['Rings threaded', parts.base],
-    ['Centre bonuses', parts.centre],
-    ['Combo bonuses', parts.combo],
+    ['Ring base', sim.scoreParts.base],
+    ['Centre bonuses', sim.scoreParts.centre],
+    ['Combo bonuses', sim.scoreParts.combo],
+    ['Landing', sim.scoreParts.landing],
+    ['Time bonus', sim.scoreParts.time],
   ];
-  if (parts.landing > 0) rows.push([`Landing (${sim.landingGrade})`, parts.landing]);
-  if (parts.time > 0) rows.push(['Time bonus', parts.time]);
+  rows.forEach(([k, v], i) => {
+    const ry = y + 190 + i * 36;
+    text(ctx, k, x + 36, ry, 17, 'rgba(234, 252, 255, 0.88)', 'left', 'normal');
+    text(ctx, String(v), x + w - 36, ry, 17, HUD.text, 'right');
+    ctx.strokeStyle = 'rgba(120, 230, 255, 0.18)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x + 36, ry + 12);
+    ctx.lineTo(x + w - 36, ry + 12);
+    ctx.stroke();
+  });
 
-  g.font = `600 13px ${FONT_STACK}`;
-  for (let i = 0; i < rows.length; i++) {
-    const rowY = topY + i * 20;
-    g.textAlign = 'right';
-    g.fillStyle = 'rgba(234,252,255,0.75)';
-    g.fillText(rows[i][0], centreX + 40, rowY);
-    g.textAlign = 'left';
-    g.fillStyle = HUD.lit;
-    g.fillText(`${rows[i][1]}`, centreX + 52, rowY);
-  }
+  text(ctx, 'TOTAL', x + 36, y + 396, 20, HUD.amber);
+  text(ctx, String(sim.score), x + w - 36, y + 400, 34, HUD.amber, 'right');
+
+  const mins = Math.floor(sim.time / 60);
+  const secs = Math.floor(sim.time % 60);
+  text(ctx, `Flight time ${mins}:${String(secs).padStart(2, '0')} · fuel left ${Math.round(sim.fuel)}`,
+    x + 36, y + 438, 15, HUD.litDim, 'left', 'normal');
+  text(ctx, 'ENTER — BACK TO TITLE', x + 36, y + h - 30, 16, HUD.lit);
+}
+
+export function drawPause(ctx) {
+  dim(ctx, 0.55);
+  glass(ctx, W / 2 - 220, H / 2 - 130, 440, 260);
+  text(ctx, 'PAUSED', W / 2, H / 2 - 58, 36, HUD.text, 'center');
+  text(ctx, 'P — resume', W / 2, H / 2 - 6, 17, HUD.lit, 'center', 'normal');
+  text(ctx, 'H — help', W / 2, H / 2 + 26, 17, HUD.lit, 'center', 'normal');
+  text(ctx, 'ESC — abandon sortie', W / 2, H / 2 + 58, 17, HUD.litDim, 'center', 'normal');
+}
+
+const HELP_ROWS = [
+  ['Steer', 'Arrow keys or WASD (mouse also steers)'],
+  ['Throttle', 'R / F, or the mouse wheel'],
+  ['Boost', 'Hold Shift — fast, thirsty'],
+  ['Cockpit view', 'C toggles chase / cockpit'],
+  ['Pause', 'P'],
+  ['Mute', 'M'],
+  ['Start', 'Enter'],
+];
+
+export function drawHelp(ctx) {
+  dim(ctx, 0.55);
+  const w = 640;
+  const h = 480;
+  const x = (W - w) / 2;
+  const y = (H - h) / 2;
+  glass(ctx, x, y, w, h);
+  text(ctx, 'HOW TO FLY', x + 36, y + 56, 28, HUD.text);
+  HELP_ROWS.forEach(([k, v], i) => {
+    const ry = y + 104 + i * 34;
+    text(ctx, k, x + 36, ry, 16, HUD.lit);
+    text(ctx, v, x + 210, ry, 16, 'rgba(234, 252, 255, 0.9)', 'left', 'normal');
+  });
+  text(ctx, 'FLYING TIPS', x + 36, y + 362, 14, HUD.amber);
+  const tips = [
+    'Thread rings through the middle: the combo is where the points live.',
+    'Below 52 knots with the nose up, the wing stalls — lower the nose.',
+    'Watch the PAPI lights on final: two white, two red means on slope.',
+    'Land slow, level and gentle for the greaser bonus.',
+  ];
+  tips.forEach((tip, i) => {
+    text(ctx, tip, x + 36, y + 390 + i * 24, 14.5, 'rgba(234, 252, 255, 0.88)', 'left', 'normal');
+  });
+  text(ctx, 'H or ESC — CLOSE', x + 36, y + h - 26, 15, HUD.litDim);
 }

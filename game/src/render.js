@@ -1,1312 +1,1030 @@
-// The valley painter: a pseudo-3D chase camera over patchwork fields.
+// Painting the valley: a painter's-algorithm scene renderer.
 //
-// World points pass through a pinhole camera that sits behind the
-// plane — or in the seat — and rolls partly with it, so banking
-// tilts the horizon while the aircraft still visibly banks
-// against it. Every shape is a canvas path: no images, no network.
+// The world is drawn back to front in fixed strata — sky, ridge
+// lines, the patchwork ground, river and road ribbons, the runway,
+// then one depth-sorted pass over every prop (trees, buildings,
+// rings, traffic, particles) — finishing with the player's own
+// aircraft. A single perspective camera serves both views: chase
+// sits behind and above the plane, cockpit sits in the seat and
+// rolls harder with the airframe. All motion derives from sim.time
+// and seeded hashes, so a frozen frame is a pure function of the
+// sim state.
 
-import { WORLD } from './config.js';
-import {
-  FIELD_CELL, fieldColourAt, groundHeightAt,
-  riverCenterAt, roadCenterAt,
-  RIVER_HALF_WIDTH, ROAD_HALF_WIDTH,
-} from './terrain.js';
+import { FIELD_COLOURS, WORLD } from './config.js';
 import { clamp, hashCell, lerp, noise1 } from './random.js';
-import { drawPlayerPlane, drawTrafficPlane } from './plane.js';
+import {
+  RIVER_WIDTH, ROAD_WIDTH, TOUCHDOWN_Z,
+  groundHeightAt, riverXAt, roadXAt, trafficPosition,
+} from './terrain.js';
+import { drawChasePlane, drawCockpit, drawTrafficPlane } from './plane.js';
 
-/** Camera offsets for the two views: behind the tail, or in the seat. */
-export const CAMERAS = {
-  chase: { back: 27, up: 7.5, rollFollow: .55 },
-  cockpit: { back: 1.5, up: 2.4, rollFollow: .85 },
-};
+const W = 1280;
+const H = 720;
+const FOCAL = 1050;
+const CELL = 100;
 
-/** Build the per-frame camera from the flight state and canvas size. */
-export function makeCamera(sim, width, height, viewName) {
-  const offsets = CAMERAS[viewName] || CAMERAS.chase;
+// --- colour helpers ---------------------------------------------------
+
+const rgbCache = new Map();
+function rgb(hex) {
+  if (!rgbCache.has(hex)) {
+    const n = parseInt(hex.slice(1), 16);
+    rgbCache.set(hex, [(n >> 16) & 255, (n >> 8) & 255, n & 255]);
+  }
+  return rgbCache.get(hex);
+}
+
+function mix(hexA, hexB, t) {
+  const a = rgb(hexA);
+  const b = rgb(hexB);
+  const r = Math.round(lerp(a[0], b[0], t));
+  const g = Math.round(lerp(a[1], b[1], t));
+  const bl = Math.round(lerp(a[2], b[2], t));
+  return `#${((r << 16) | (g << 8) | bl).toString(16).padStart(6, '0')}`;
+}
+
+function shade(hex, f) {
+  const [r, g, b] = rgb(hex);
+  return `rgb(${Math.round(r * f)},${Math.round(g * f)},${Math.round(b * f)})`;
+}
+
+// --- camera -----------------------------------------------------------
+
+function makeCamera(sim, view) {
   const sinH = Math.sin(sim.heading);
   const cosH = Math.cos(sim.heading);
-  return {
-    width,
-    height,
-    cx: width / 2,
-    cy: height * .46,
-    focal: height * 1.05,
-    camX: sim.x - sinH * offsets.back,
-    camZ: sim.z - cosH * offsets.back,
-    camAlt: sim.alt + offsets.up,
+  const chase = view !== 'cockpit';
+  const titleCam = view === 'title';
+  const back = titleCam ? 58 : chase ? 30 : 0;
+  const cam = {
+    x: sim.x - sinH * back,
+    z: sim.z - cosH * back,
+    alt: sim.alt + (titleCam ? 5 : chase ? 8 : 1.6),
     sinH,
     cosH,
-    pitchShift: Math.tan(sim.pitch) * height * .5,
-    rollCam: sim.roll * offsets.rollFollow,
-    viewName,
+    horizonY: H * 0.44 + Math.tan(sim.pitch * 0.5) * FOCAL,
+    roll: sim.roll * (titleCam ? 0.3 : chase ? 0.34 : 0.9),
+    chase,
   };
-}
-
-/**
- * Project a world point into screen space, or return null when it
- * sits behind the camera. Screen points carry `d`, the forward
- * distance, for haze calculations.
- */
-export function project(cam, worldX, worldY, worldZ) {
-  const dx = worldX - cam.camX;
-  const dz = worldZ - cam.camZ;
-  const forward = dx * cam.sinH + dz * cam.cosH;
-  if (forward < 2) return null;
-  const rightward = dx * cam.cosH - dz * cam.sinH;
-  let sx = cam.cx + (rightward / forward) * cam.focal;
-  let sy = cam.cy - ((worldY - cam.camAlt) / forward) * cam.focal + cam.pitchShift;
-  if (cam.rollCam !== 0) {
-    const relX = sx - cam.cx;
-    const relY = sy - cam.cy;
-    const cosRoll = Math.cos(-cam.rollCam);
-    const sinRoll = Math.sin(-cam.rollCam);
-    sx = cam.cx + relX * cosRoll - relY * sinRoll;
-    sy = cam.cy + relX * sinRoll + relY * cosRoll;
-  }
-  return { x: sx, y: sy, d: forward };
-}
-
-/** Parse a '#rrggbb' or 'rgb(r,g,b)' colour into [r, g, b]. */
-function parseColour(text) {
-  if (text.startsWith('#')) {
-    const packed = parseInt(text.slice(1), 16);
-    return [(packed >> 16) & 0xff, (packed >> 8) & 0xff, packed & 0xff];
-  }
-  const channels = text.match(/\d+/g) || [0, 0, 0];
-  return [Number(channels[0]), Number(channels[1]), Number(channels[2])];
-}
-
-/** Blend two colours ('#rrggbb' or 'rgb(...)') by t in [0, 1]. */
-function mixColours(colourA, colourB, amount) {
-  const from = parseColour(colourA);
-  const to = parseColour(colourB);
-  const r = Math.round(lerp(from[0], to[0], amount));
-  const gCh = Math.round(lerp(from[1], to[1], amount));
-  const b = Math.round(lerp(from[2], to[2], amount));
-  return `rgb(${r},${gCh},${b})`;
-}
-
-/** Push a colour toward the horizon haze as distance grows. */
-function hazed(hexColour, distance, hazeColour) {
-  const amount = clamp((distance - 1400) / 5600, 0, .45);
-  if (amount <= 0) return hexColour;
-  return mixColours(hexColour, hazeColour, amount);
-}
-
-/** Fill a projected quad; silently skip it when a corner is behind. */
-function quad(g, a, b, c, d, style) {
-  if (!a || !b || !c || !d) return;
-  g.fillStyle = style;
-  g.beginPath();
-  g.moveTo(a.x, a.y);
-  g.lineTo(b.x, b.y);
-  g.lineTo(c.x, c.y);
-  g.lineTo(d.x, d.y);
-  g.closePath();
-  g.fill();
-}
-
-/**
- * The sky: mission gradient, the sun with its glow and flare
- * ghosts, high cirrus, and three parallax mountain layers.
- */
-function drawSky(g, cam, sim) {
-  const W = cam.width;
-  const H = cam.height;
-  const sky = sim.mission.sky;
-
-  const skyGrad = g.createLinearGradient(0, 0, 0, H * .72);
-  skyGrad.addColorStop(0, sky.top);
-  skyGrad.addColorStop(.55, sky.mid);
-  skyGrad.addColorStop(1, sky.horizon);
-  g.fillStyle = skyGrad;
-  g.fillRect(0, 0, W, H);
-
-  // The sun holds a fixed azimuth in the east-north-east, so
-  // turning the plane sweeps it across the sky.
-  const sunAzimuth = .7;
-  let sunRel = sunAzimuth - sim.heading;
-  while (sunRel > Math.PI) sunRel -= Math.PI * 2;
-  while (sunRel < -Math.PI) sunRel += Math.PI * 2;
-  if (Math.abs(sunRel) < 1.35) {
-    const sunX = cam.cx + Math.tan(sunRel) * cam.focal;
-    const sunY = cam.cy - cam.focal * .34 + cam.pitchShift;
-
-    // A broad warm wash first, so that quarter of sky feels sunlit.
-    const wash = g.createRadialGradient(sunX, sunY, 10, sunX, sunY, H * .95);
-    wash.addColorStop(0, `rgba(255,236,180,${.22 + sky.warm * .22})`);
-    wash.addColorStop(1, 'rgba(255,236,180,0)');
-    g.fillStyle = wash;
-    g.fillRect(sunX - H * .95, sunY - H * .95, H * 1.9, H * 1.9);
-
-    const glow = g.createRadialGradient(sunX, sunY, 4, sunX, sunY, H * .42);
-    glow.addColorStop(0, 'rgba(255,244,190,0.85)');
-    glow.addColorStop(.25, 'rgba(255,230,160,0.35)');
-    glow.addColorStop(1, 'rgba(255,230,160,0)');
-    g.fillStyle = glow;
-    g.fillRect(sunX - H * .42, sunY - H * .42, H * .84, H * .84);
-
-    g.fillStyle = sky.sun;
-    g.beginPath();
-    g.arc(sunX, sunY, H * .032, 0, Math.PI * 2);
-    g.fill();
-
-    // Two faint flare ghosts along the sun-to-centre axis.
-    for (const ghostT of [.42, .78]) {
-      const ghostX = sunX + (cam.cx - sunX) * ghostT;
-      const ghostY = sunY + (cam.cy - sunY) * ghostT;
-      g.strokeStyle = 'rgba(255,240,200,0.13)';
-      g.lineWidth = 1.4;
-      g.beginPath();
-      g.arc(ghostX, ghostY, H * (.02 + ghostT * .025), 0, Math.PI * 2);
-      g.stroke();
-    }
-  }
-
-  drawCirrus(g, cam, sim);
-
-  // Where flat ground at the view distance lands on screen: the
-  // base line the mountain layers stand on.
-  const farPoint = project(
-    cam,
-    cam.camX + cam.sinH * WORLD.viewDistance,
-    0,
-    cam.camZ + cam.cosH * WORLD.viewDistance,
-  );
-  const horizonY = farPoint ? farPoint.y : cam.cy + cam.pitchShift;
-  drawMountainLayer(g, cam, sim, horizonY, .115, '#7d9cc4', 1.1, false);
-  drawMountainLayer(g, cam, sim, horizonY, .085, '#5b7fae', 1.9, false);
-  drawMountainLayer(g, cam, sim, horizonY, .05, '#46648c', 3.1, true);
-
-  // A soft haze band over the junction melts ridge and fields together.
-  const hazeBand = g.createLinearGradient(0, horizonY - H * .055, 0, horizonY + H * .045);
-  hazeBand.addColorStop(0, 'rgba(207,233,247,0)');
-  hazeBand.addColorStop(.55, 'rgba(207,233,247,0.2)');
-  hazeBand.addColorStop(1, 'rgba(207,233,247,0)');
-  g.fillStyle = hazeBand;
-  g.fillRect(0, horizonY - H * .055, W, H * .1);
-}
-
-/** High cirrus: long thin streaks far above the cumulus. */
-function drawCirrus(g, cam, sim) {
-  const W = cam.width;
-  const H = cam.height;
-  g.fillStyle = 'rgba(255,255,255,0.13)';
-  for (let s = 0; s < 6; s++) {
-    const sx = ((sim.time * 1.1 + s * 373) % (W * 1.5)) - W * .25;
-    const sy = H * (.06 + hashCell(s, 77) * .2) + cam.pitchShift * .6;
-    const len = W * (.16 + hashCell(s, 31) * .22);
-    g.beginPath();
-    g.ellipse(sx, sy, len, H * .008 + hashCell(s, 9) * H * .008, -.03, 0, Math.PI * 2);
-    g.fill();
-  }
-}
-
-/**
- * One parallax mountain layer: faceted slopes lit on their
- * eastern faces, with snow caps on the tallest peaks when asked.
- */
-function drawMountainLayer(g, cam, sim, baseY, heightFrac, baseColour, parallax, snow) {
-  const W = cam.width;
-  const H = cam.height;
-  const scroll = sim.heading * parallax * 10;
-
-  const ridge = [];
-  for (let sx = -20; sx <= W + 20; sx += 26) {
-    const sampleT = (sx / W) * 9 + scroll;
-    const peakH =
-      (noise1(sampleT, snow ? 21 : 13) * .65 + noise1(sampleT * 2.7, 5) * .35) *
-      H * heightFrac * 2.2;
-    ridge.push({ x: sx, y: baseY - peakH, peak: peakH });
-  }
-
-  // Slopes facing the eastern sun catch light; the others fall dark.
-  const litFace = mixColours(baseColour, '#ffffff', .16);
-  const darkFace = mixColours(baseColour, '#16283e', .22);
-  for (let i = 0; i < ridge.length - 1; i++) {
-    const a = ridge[i];
-    const b = ridge[i + 1];
-    g.fillStyle = b.y < a.y ? litFace : darkFace;
-    g.beginPath();
-    g.moveTo(a.x, baseY + 30);
-    g.lineTo(a.x, a.y);
-    g.lineTo(b.x, b.y);
-    g.lineTo(b.x, baseY + 30);
-    g.closePath();
-    g.fill();
-  }
-
-  if (snow) {
-    g.fillStyle = 'rgba(245,250,255,0.92)';
-    for (let i = 1; i < ridge.length - 1; i++) {
-      const peak = ridge[i];
-      const summit =
-        peak.peak > H * .085 && peak.y < ridge[i - 1].y && peak.y < ridge[i + 1].y;
-      if (!summit) continue;
-      g.beginPath();
-      g.moveTo(peak.x - 13, peak.y + 11);
-      g.lineTo(peak.x, peak.y - 1);
-      g.lineTo(peak.x + 13, peak.y + 11);
-      g.lineTo(peak.x + 5, peak.y + 7);
-      g.lineTo(peak.x, peak.y + 12);
-      g.lineTo(peak.x - 5, peak.y + 7);
-      g.closePath();
-      g.fill();
-    }
-  }
-}
-
-/**
- * The patchwork ground: bands of field cells from the nose to the
- * horizon, every corner lifted by the real terrain height so the
- * hills carry relief.
- */
-function drawGround(g, cam, sim) {
-  const hazeColour = sim.mission.sky.horizon;
-
-  // Underlay first: hazed field colour from the horizon down, so
-  // no sky ever shows through at the far bands or frame edges.
-  // Its top edge follows the rolled horizon, not a straight line.
-  const farPointAt = (lateral) =>
-    project(
-      cam,
-      cam.camX + cam.sinH * WORLD.viewDistance + cam.cosH * lateral,
-      0,
-      cam.camZ + cam.cosH * WORLD.viewDistance - cam.sinH * lateral,
-    );
-  const farLeft = farPointAt(-Math.tan(.9) * WORLD.viewDistance);
-  const farRight = farPointAt(Math.tan(.9) * WORLD.viewDistance);
-  g.fillStyle = hazed('#5d8a58', 3000, hazeColour);
-  g.beginPath();
-  g.moveTo(-4, (farLeft ? farLeft.y : cam.cy) - 3);
-  g.lineTo(cam.width + 4, (farRight ? farRight.y : cam.cy) - 3);
-  g.lineTo(cam.width + 4, cam.height + 4);
-  g.lineTo(-4, cam.height + 4);
-  g.closePath();
-  g.fill();
-
-  const bands = [];
-  let bandStart = 10;
-  while (bandStart < WORLD.viewDistance) {
-    const bandEnd = bandStart + Math.max(6, bandStart * .12);
-    bands.push([bandStart, bandEnd]);
-    bandStart = bandEnd;
-  }
-
-  // Lateral cells are spaced by view angle rather than metres, so
-  // each cell covers about the same screen width and the frame
-  // edges never streak. The field of view reaches past the screen
-  // corners so a hard bank never bares the underlay.
-  const halfFov = .97;
-  const cellsAcross = 50;
-
-  for (let bandIdx = bands.length - 1; bandIdx >= 0; bandIdx--) {
-    const [nearDist, farDist] = bands[bandIdx];
-    for (let cellIdx = 0; cellIdx < cellsAcross; cellIdx++) {
-      const angle0 = -halfFov + (cellIdx / cellsAcross) * halfFov * 2;
-      const angle1 = -halfFov + ((cellIdx + 1) / cellsAcross) * halfFov * 2;
-
-      const corners = [
-        [Math.tan(angle0) * nearDist, nearDist],
-        [Math.tan(angle1) * nearDist, nearDist],
-        [Math.tan(angle1) * farDist, farDist],
-        [Math.tan(angle0) * farDist, farDist],
-      ].map(([lat, dist]) => {
-        const wx = cam.camX + cam.sinH * dist + cam.cosH * lat;
-        const wz = cam.camZ + cam.cosH * dist - cam.sinH * lat;
-        return project(cam, wx, groundHeightAt(wx, wz), wz);
-      });
-
-      const midDist = (nearDist + farDist) / 2;
-      const midLat = Math.tan((angle0 + angle1) / 2) * midDist;
-      const midX = cam.camX + cam.sinH * midDist + cam.cosH * midLat;
-      const midZ = cam.camZ + cam.cosH * midDist - cam.sinH * midLat;
-
-      // Rising ground darkens toward forest green so the hills
-      // read as wooded slopes; only the highest far ridges blue
-      // off, and gently, so the patchwork still reads through.
-      const midH = groundHeightAt(midX, midZ);
-      const baseColour = fieldColourAt(midX, midZ);
-      const cellCol = Math.floor(midX / FIELD_CELL);
-      const cellRow = Math.floor(midZ / FIELD_CELL);
-      const jitter = hashCell(cellCol * 3 + 1, cellRow * 5 + 2);
-      let cellColour = mixColours(
-        baseColour,
-        jitter > .5 ? '#ffffff' : '#20301a',
-        Math.abs(jitter - .5) * .16,
-      );
-      if (midH > 16) {
-        cellColour = mixColours(cellColour, '#527a42', clamp((midH - 16) / 85, 0, .5));
-      }
-      if (midH > 55 && nearDist > 1400) {
-        const blueAmount =
-          clamp((midH - 55) / 70, 0, .34) * clamp((nearDist - 1400) / 2600, 0, 1);
-        cellColour = mixColours(cellColour, '#64809f', blueAmount);
-      }
-
-      quad(g, corners[0], corners[1], corners[2], corners[3], hazed(cellColour, nearDist, hazeColour));
-      drawFieldDetail(g, corners, cellCol, cellRow, nearDist, baseColour);
-    }
-  }
-}
-
-/**
- * The close-up life of one field cell: crop rows on ploughed
- * fields, a dark hedgerow along some boundaries, the odd pond
- * catching the sky, and grass speckle on the nearest ground. All
- * derived from the cell hash, so the valley is identical on every
- * visit.
- */
-function drawFieldDetail(g, corners, cellCol, cellRow, nearDist, cellColour) {
-  if (!corners[0] || !corners[1] || !corners[2] || !corners[3]) return;
-  const [nearLeft, nearRight, farRight, farLeft] = corners;
-  const interp = (a, b, t) => ({ x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t) });
-
-  // A pond in the rare wet cell: a soft ellipse of sky-blue water.
-  const pondRoll =
-    hashCell(cellCol * 31 + 7, cellRow * 17 + 3) * .6 +
-    hashCell(cellCol * 13 + 1, cellRow * 29 + 5) * .4;
-  if (nearDist < 1500 && pondRoll > .965) {
-    const pondX = (nearLeft.x + farRight.x) / 2;
-    const pondY = (nearLeft.y + farRight.y) / 2;
-    const pondRx = Math.abs(farRight.x - nearLeft.x) * .24;
-    const pondRy = Math.max(1.5, Math.abs(farRight.y - nearLeft.y) * .24);
-    g.fillStyle = '#5ea8dd';
-    g.beginPath();
-    g.ellipse(pondX, pondY, pondRx, pondRy, 0, 0, Math.PI * 2);
-    g.fill();
-    g.strokeStyle = 'rgba(240,250,255,0.45)';
-    g.lineWidth = 1;
-    g.beginPath();
-    g.ellipse(pondX - pondRx * .25, pondY - pondRy * .3, pondRx * .4, pondRy * .35, 0, 0, Math.PI * 2);
-    g.stroke();
-    return;
-  }
-
-  if (nearDist >= 750) return;
-
-  // Crop rows only on ploughed browns and golds, and only a whisper.
-  const ploughed = ['#d9b45c', '#b98d4f', '#c9bd5f', '#c4a35a'].includes(cellColour);
-  const cropRoll = hashCell(cellCol * 7 + 4, cellRow * 3 + 8);
-  if (ploughed && cropRoll > .45) {
-    g.strokeStyle = 'rgba(90,64,30,0.10)';
-    g.lineWidth = 1;
-    for (const rowT of [.3, .5, .7]) {
-      const nearPt = interp(nearLeft, nearRight, rowT);
-      const farPt = interp(farLeft, farRight, rowT);
-      g.beginPath();
-      g.moveTo(lerp(nearPt.x, farPt.x, .18), lerp(nearPt.y, farPt.y, .18));
-      g.lineTo(lerp(nearPt.x, farPt.x, .82), lerp(nearPt.y, farPt.y, .82));
-      g.stroke();
-    }
-  }
-
-  // A hedgerow along the far boundary of some fields: a thick
-  // dark-green seam, broken per cell so seams never rule one line
-  // across the whole valley.
-  if (hashCell(cellCol + cellRow * 131, cellRow - cellCol * 57) > .86) {
-    g.strokeStyle = 'rgba(34,66,32,0.5)';
-    g.lineWidth = clamp(900 / nearDist, 1.2, 4);
-    g.beginPath();
-    g.moveTo(lerp(farLeft.x, farRight.x, .08), lerp(farLeft.y, farRight.y, .08));
-    g.lineTo(lerp(farLeft.x, farRight.x, .92), lerp(farLeft.y, farRight.y, .92));
-    g.stroke();
-  }
-
-  // Grass speckle on the nearest ground, so a low pass never
-  // crosses one flat wash of colour.
-  if (nearDist < 300) {
-    g.strokeStyle = 'rgba(40,70,30,0.28)';
-    g.lineWidth = 1.2;
-    for (let blade = 0; blade < 5; blade++) {
-      const u = hashCell(cellCol * 19 + blade, cellRow * 23);
-      const v = hashCell(cellCol * 23, cellRow * 19 + blade);
-      const top = interp(interp(nearLeft, nearRight, u), interp(farLeft, farRight, u), v);
-      g.beginPath();
-      g.moveTo(top.x, top.y);
-      g.lineTo(top.x + 1.5, top.y - 3.5);
-      g.stroke();
-    }
-  }
-
-  // The faintest cell seam, nearest ground only.
-  if (nearDist < 420) {
-    g.strokeStyle = 'rgba(30,50,25,0.05)';
-    g.lineWidth = 1;
-    g.beginPath();
-    g.moveTo(nearLeft.x, nearLeft.y);
-    g.lineTo(nearRight.x, nearRight.y);
-    g.stroke();
-  }
-}
-
-/** A world-space ribbon (river or road) as projected quads along Z. */
-function drawRibbon(g, cam, sim, centreAt, halfWidth, colour, dashColour) {
-  const hazeColour = sim.mission.sky.horizon;
-  const firstZ = Math.floor((cam.camZ - 200) / 60) * 60;
-  for (let depth = firstZ; depth < cam.camZ + WORLD.viewDistance; depth += 60) {
-    const cNear = centreAt(depth);
-    const cFar = centreAt(depth + 60);
-    const seg = [
-      project(cam, cNear - halfWidth, groundHeightAt(cNear - halfWidth, depth) + .4, depth),
-      project(cam, cNear + halfWidth, groundHeightAt(cNear + halfWidth, depth) + .4, depth),
-      project(cam, cFar + halfWidth, groundHeightAt(cFar + halfWidth, depth + 60) + .4, depth + 60),
-      project(cam, cFar - halfWidth, groundHeightAt(cFar - halfWidth, depth + 60) + .4, depth + 60),
-    ];
-    if (seg.some((p) => p && p.d > WORLD.viewDistance)) continue;
-    quad(g, seg[0], seg[1], seg[2], seg[3], hazed(colour, seg[0] ? seg[0].d : 4000, hazeColour));
-    if (dashColour && Math.floor(depth / 60) % 2 === 0) {
-      const dA = project(cam, cNear - 1.1, groundHeightAt(cNear, depth) + .6, depth + 8);
-      const dB = project(cam, cNear + 1.1, groundHeightAt(cNear, depth) + .6, depth + 8);
-      const dC = project(cam, cFar + 1.1, groundHeightAt(cFar, depth + 60) + .6, depth + 38);
-      const dD = project(cam, cFar - 1.1, groundHeightAt(cFar, depth + 60) + .6, depth + 38);
-      quad(g, dA, dB, dC, dD, dashColour);
-    }
-  }
-}
-
-/** Sun glints skating on the river, drifting downstream. */
-function drawRiverSparkle(g, cam, sim) {
-  const firstZ = Math.floor((cam.camZ - 100) / 90) * 90;
-  g.strokeStyle = 'rgba(235,248,255,0.55)';
-  g.lineCap = 'round';
-  for (let depth = firstZ; depth < cam.camZ + 2600; depth += 90) {
-    const phase = hashCell(Math.floor(depth / 90), 41);
-    const glintZ = depth + ((sim.time * 14 + phase * 90) % 90);
-    const glintX = riverCenterAt(glintZ) + (phase - .5) * RIVER_HALF_WIDTH * 1.1;
-    const start = project(cam, glintX - 4, groundHeightAt(glintX, glintZ) + .8, glintZ);
-    const end = project(cam, glintX + 4, groundHeightAt(glintX, glintZ) + .8, glintZ + 7);
-    if (!start || !end) continue;
-    g.lineWidth = clamp(300 / start.d, .8, 2.6);
-    g.beginPath();
-    g.moveTo(start.x, start.y);
-    g.lineTo(end.x, end.y);
-    g.stroke();
-  }
-}
-
-/** Three little cars trundling along the valley road, headlights on. */
-function drawRoadCars(g, cam, sim) {
-  const cars = [
-    { speed: 11, offset: 300, colour: '#d8574a', lane: 3.4 },
-    { speed: -9, offset: 1500, colour: '#e8b13c', lane: -3.4 },
-    { speed: 13, offset: 2600, colour: '#eef3f7', lane: 3.4 },
-  ];
-  for (const car of cars) {
-    const span = 4600;
-    let carZ = (car.offset + sim.time * car.speed) % span;
-    if (carZ < 0) carZ += span;
-    carZ -= 200;
-    const carX = roadCenterAt(carZ) + car.lane;
-    const pt = project(cam, carX, groundHeightAt(carX, carZ) + 1.6, carZ);
-    if (!pt || pt.d > 2400) continue;
-    const scale = clamp(900 / pt.d, 1.6, 9);
-    g.fillStyle = car.colour;
-    g.beginPath();
-    g.roundRect(pt.x - scale * .55, pt.y - scale * .42, scale * 1.1, scale * .62, scale * .2);
-    g.fill();
-    g.fillStyle = 'rgba(30,40,55,0.85)';
-    g.fillRect(pt.x - scale * .34, pt.y - scale * .62, scale * .68, scale * .26);
-    g.fillStyle = 'rgba(255,240,190,0.9)';
-    g.beginPath();
-    g.arc(pt.x - scale * .3, pt.y + scale * .08, Math.max(.7, scale * .11), 0, Math.PI * 2);
-    g.arc(pt.x + scale * .3, pt.y + scale * .08, Math.max(.7, scale * .11), 0, Math.PI * 2);
-    g.fill();
-  }
-}
-
-/**
- * The runway strip: threshold keys, touchdown bars, numerals,
- * PAPI lights and the edge lights down both sides.
- */
-function drawRunway(g, cam, sim) {
-  const strip = WORLD.runway;
-  const west = strip.x - strip.width / 2;
-  const east = strip.x + strip.width / 2;
-  const thrZ = strip.z;
-  const farZ = strip.z + strip.length;
-  const pt = (x, z, lift = .5) => project(cam, x, groundHeightAt(x, z) + lift, z);
-
-  quad(g, pt(west, thrZ), pt(east, thrZ), pt(east, farZ), pt(west, farZ), '#3c4148');
-
-  // Threshold piano keys.
-  for (let k = 0; k < 6; k++) {
-    const keyWest = west + 3 + k * ((strip.width - 6) / 6);
-    const keyEast = keyWest + (strip.width - 6) / 12;
-    quad(
-      g,
-      pt(keyWest, thrZ + 4, .7), pt(keyEast, thrZ + 4, .7),
-      pt(keyEast, thrZ + 26, .7), pt(keyWest, thrZ + 26, .7),
-      '#e8ecf0',
-    );
-  }
-
-  // Runway numerals just past the threshold, squashed by perspective.
-  const numCentre = pt(strip.x, thrZ + 76, .7);
-  if (numCentre && numCentre.d < 1200) {
-    const numSize = clamp((30 / numCentre.d) * cam.focal, 4, 56);
-    g.save();
-    g.translate(numCentre.x, numCentre.y);
-    g.scale(1, .5);
-    g.fillStyle = 'rgba(232,236,240,0.92)';
-    g.font = `800 ${numSize}px system-ui, sans-serif`;
-    g.textAlign = 'center';
-    g.fillText('3 6', 0, numSize * .34);
-    g.restore();
-  }
-
-  // Touchdown-zone bars: three pairs either side of the centreline.
-  for (const barZ of [thrZ + 96, thrZ + 140, thrZ + 184]) {
-    quad(
-      g,
-      pt(strip.x - 12, barZ, .7), pt(strip.x - 4, barZ, .7),
-      pt(strip.x - 4, barZ + 22, .7), pt(strip.x - 12, barZ + 22, .7),
-      '#e8ecf0',
-    );
-    quad(
-      g,
-      pt(strip.x + 4, barZ, .7), pt(strip.x + 12, barZ, .7),
-      pt(strip.x + 12, barZ + 22, .7), pt(strip.x + 4, barZ + 22, .7),
-      '#e8ecf0',
-    );
-  }
-
-  // Centreline dashes.
-  for (let dashZ = thrZ + 44; dashZ < farZ - 30; dashZ += 46) {
-    quad(
-      g,
-      pt(strip.x - 1, dashZ, .7), pt(strip.x + 1, dashZ, .7),
-      pt(strip.x + 1, dashZ + 24, .7), pt(strip.x - 1, dashZ + 24, .7),
-      '#e8ecf0',
-    );
-  }
-
-  drawPapiLights(g, cam, sim, pt);
-
-  // Edge lights: warm dots down both sides, brighter on final.
-  const onFinal = sim.ringIndex >= sim.rings.length;
-  for (let lightZ = thrZ; lightZ <= farZ; lightZ += 52) {
-    for (const lightX of [west - 2, east + 2]) {
-      const lp = pt(lightX, lightZ, 1);
-      if (!lp) continue;
-      const size = clamp(160 / lp.d, 1, 5);
-      g.fillStyle = onFinal ? '#ffd98a' : '#cfe6ff';
-      g.beginPath();
-      g.arc(lp.x, lp.y, size, 0, Math.PI * 2);
-      g.fill();
-    }
-  }
-}
-
-/**
- * The four PAPI boxes left of the threshold. Each flips white or
- * red with the pilot's glidepath angle, so two-and-two means on
- * the slope — the language every real runway speaks.
- */
-function drawPapiLights(g, cam, sim, pt) {
-  const strip = WORLD.runway;
-  const aim = { x: strip.x, z: strip.z + 60 };
-  const distToAim = Math.hypot(sim.x - aim.x, sim.z - aim.z);
-  const glideAngle =
-    (Math.atan2(sim.alt - groundHeightAt(aim.x, aim.z), Math.max(30, distToAim)) * 180) / Math.PI;
-  const flipAngles = [2.5, 2.83, 3.17, 3.5];
-
-  for (let i = 0; i < 4; i++) {
-    const bp = pt(strip.x - strip.width / 2 - 9 - i * 5.5, strip.z + 60, 1.4);
-    if (!bp) continue;
-    const scale = clamp(700 / bp.d, 1.6, 7);
-    g.fillStyle = '#20262e';
-    g.fillRect(bp.x - scale * .7, bp.y - scale * .45, scale * 1.4, scale * .9);
-    g.save();
-    g.shadowBlur = scale * 1.6;
-    const white = glideAngle >= flipAngles[i];
-    g.shadowColor = white ? '#ffffff' : '#ff4b3e';
-    g.fillStyle = white ? '#ffffff' : '#ff4b3e';
-    g.beginPath();
-    g.arc(bp.x, bp.y, scale * .42, 0, Math.PI * 2);
-    g.fill();
-    g.restore();
-  }
-}
-
-/** The town: shaded boxes with lit windows, farthest first. */
-function drawTown(g, cam, sim) {
-  const sorted = [...sim.town].sort((a, b) => {
-    const distA = Math.hypot(a.x - cam.camX, a.z - cam.camZ);
-    const distB = Math.hypot(b.x - cam.camX, b.z - cam.camZ);
-    return distB - distA;
-  });
-
-  for (const b of sorted) {
-    const baseH = groundHeightAt(b.x, b.z);
-    const westX = b.x - b.w / 2;
-    const eastX = b.x + b.w / 2;
-    const southZ = b.z - b.d / 2;
-    const northZ = b.z + b.d / 2;
-    const roofH = baseH + b.h;
-    const c = {
-      sw: project(cam, westX, baseH, southZ),
-      se: project(cam, eastX, baseH, southZ),
-      ne: project(cam, eastX, baseH, northZ),
-      nw: project(cam, westX, baseH, northZ),
-      tsw: project(cam, westX, roofH, southZ),
-      tse: project(cam, eastX, roofH, southZ),
-      tne: project(cam, eastX, roofH, northZ),
-      tnw: project(cam, westX, roofH, northZ),
+  cam.project = (x, z, alt) => {
+    const dx = x - cam.x;
+    const dz = z - cam.z;
+    const f = dx * sinH + dz * cosH;
+    if (f < 1.5) return null;
+    const r = dx * cosH - dz * sinH;
+    return {
+      x: W / 2 + (r / f) * FOCAL,
+      y: cam.horizonY - ((alt - cam.alt) / f) * FOCAL,
+      f,
+      scale: FOCAL / f,
     };
-    if (!c.sw || !c.se || !c.ne || !c.nw) continue;
-
-    const warmth = sim.mission.sky.warm;
-    const sunlitWall = `rgb(${Math.round(lerp(196, 226, b.tint))},${Math.round(lerp(182, 198, b.tint))},${Math.round(lerp(164, 168, b.tint))})`;
-    const shadedWall = `rgb(${Math.round(lerp(138, 168, b.tint))},${Math.round(lerp(128, 142, b.tint))},${Math.round(lerp(118, 122, b.tint))})`;
-    const roofColour = b.tint > .5 ? '#9c5a44' : '#5d6d7c';
-
-    // A ground shadow so the box sits on the fields, not above them.
-    quad(
-      g,
-      project(cam, westX - 3, baseH + .3, southZ - 3),
-      project(cam, eastX + 7, baseH + .3, southZ - 3),
-      project(cam, eastX + 7, baseH + .3, northZ + 7),
-      project(cam, westX - 3, baseH + .3, northZ + 7),
-      'rgba(40,60,35,0.35)',
-    );
-
-    // South face toward the approaching pilot, plus the side face.
-    quad(g, c.sw, c.se, c.tse, c.tsw, sunlitWall);
-    if (cam.camX < b.x) quad(g, c.sw, c.nw, c.tnw, c.tsw, shadedWall);
-    else quad(g, c.se, c.ne, c.tne, c.tse, shadedWall);
-    quad(g, c.tsw, c.tse, c.tne, c.tnw, roofColour);
-
-    // Windows across the south face.
-    const rows = Math.max(1, Math.floor(b.h / 11));
-    const cols = Math.max(1, Math.floor(b.w / 10));
-    g.fillStyle = warmth > .4 ? 'rgba(255,214,130,0.95)' : 'rgba(190,225,245,0.85)';
-    for (let row = 0; row < rows; row++) {
-      for (let col = 0; col < cols; col++) {
-        const litRoll = hashCell(Math.round(b.x) + col * 3, Math.round(b.z) + row * 7);
-        if (litRoll < .45) continue;
-        const across = (col + .5) / cols;
-        const up = (row + .5) / rows;
-        const winX = lerp(c.sw.x, c.se.x, across);
-        const winY = lerp(lerp(c.sw.y, c.se.y, across), lerp(c.tsw.y, c.tse.y, across), up);
-        const winSize = clamp(220 / c.sw.d, .6, 3.4);
-        g.fillRect(winX - winSize / 2, winY - winSize / 2, winSize, winSize * 1.3);
-      }
-    }
-  }
-}
-
-/** Trees near the flight path: pines and round oaks, farthest first. */
-function drawTrees(g, cam, sim) {
-  const nearby = sim.trees
-    .map((tree) => ({
-      tree,
-      distance: Math.hypot(tree.x - cam.camX, tree.z - cam.camZ),
-    }))
-    .filter(({ distance }) => distance < 1900)
-    .sort((a, b) => b.distance - a.distance);
-
-  for (const { tree } of nearby) {
-    const baseH = groundHeightAt(tree.x, tree.z);
-    const foot = project(cam, tree.x, baseH, tree.z);
-    const top = project(cam, tree.x, baseH + tree.size, tree.z);
-    if (!foot || !top) continue;
-    const hPx = foot.y - top.y;
-    if (hPx < 2.5) continue;
-    const wPx = hPx * .34;
-
-    // A soft shadow pool east of the trunk, so the tree stands in sun.
-    g.fillStyle = 'rgba(34,54,28,0.30)';
-    g.beginPath();
-    g.ellipse(foot.x + wPx * .35, foot.y + 1, wPx * 1.05, Math.max(1, hPx * .07), 0, 0, Math.PI * 2);
-    g.fill();
-
-    g.fillStyle = '#5d4630';
-    g.fillRect(
-      foot.x - Math.max(.6, wPx * .07), foot.y - hPx * .16,
-      Math.max(1.2, wPx * .14), hPx * .16,
-    );
-
-    const foliage = tree.tint > .5 ? '#3d6b33' : '#2f5c2e';
-    if (tree.oak) {
-      // Round canopy: three overlapping crowns, lit on top.
-      g.fillStyle = foliage;
-      g.beginPath();
-      g.arc(foot.x, foot.y - hPx * .52, wPx * 1.02, 0, Math.PI * 2);
-      g.arc(foot.x - wPx * .55, foot.y - hPx * .4, wPx * .66, 0, Math.PI * 2);
-      g.arc(foot.x + wPx * .55, foot.y - hPx * .4, wPx * .66, 0, Math.PI * 2);
-      g.fill();
-      g.fillStyle = 'rgba(190,230,150,0.24)';
-      g.beginPath();
-      g.arc(foot.x - wPx * .2, foot.y - hPx * .66, wPx * .5, 0, Math.PI * 2);
-      g.fill();
-      continue;
-    }
-
-    g.fillStyle = foliage;
-    g.beginPath();
-    g.moveTo(foot.x - wPx, foot.y - hPx * .12);
-    g.lineTo(foot.x, foot.y - hPx * .62);
-    g.lineTo(foot.x + wPx, foot.y - hPx * .12);
-    g.closePath();
-    g.fill();
-    g.beginPath();
-    g.moveTo(foot.x - wPx * .68, foot.y - hPx * .48);
-    g.lineTo(foot.x, top.y);
-    g.lineTo(foot.x + wPx * .68, foot.y - hPx * .48);
-    g.closePath();
-    g.fill();
-  }
-}
-
-/** Farmsteads: red barn with white gable, a silo, hay bales on the apron. */
-function drawFarms(g, cam, sim) {
-  const sorted = [...sim.farms].sort(
-    (a, b) =>
-      Math.hypot(b.x - cam.camX, b.z - cam.camZ) -
-      Math.hypot(a.x - cam.camX, a.z - cam.camZ),
-  );
-
-  for (const farm of sorted) {
-    const baseH = groundHeightAt(farm.x, farm.z);
-    const cosA = Math.cos(farm.angle);
-    const sinA = Math.sin(farm.angle);
-    const lp = (lx, lz, lift = 0) =>
-      project(cam, farm.x + lx * cosA - lz * sinA, baseH + lift, farm.z + lx * sinA + lz * cosA);
-    const centre = lp(0, 0);
-    if (!centre || centre.d > 3200) continue;
-
-    // Dirt apron under the buildings.
-    quad(g, lp(-26, -20, .3), lp(30, -20, .3), lp(30, 22, .3), lp(-26, 22, .3), 'rgba(176,150,104,0.55)');
-
-    // Barn: red walls, pale gabled roof, dark door.
-    const halfW = 13;
-    const halfD = 9;
-    const barnH = 7;
-    const sw = lp(-halfW, -halfD);
-    const se = lp(halfW, -halfD);
-    const ne = lp(halfW, halfD);
-    const nw = lp(-halfW, halfD);
-    const tsw = lp(-halfW, -halfD, barnH);
-    const tse = lp(halfW, -halfD, barnH);
-    const tne = lp(halfW, halfD, barnH);
-    const tnw = lp(-halfW, halfD, barnH);
-    const ridgeS = lp(0, -halfD, barnH + 4);
-    const ridgeN = lp(0, halfD, barnH + 4);
-    if (sw && se && ne && nw && tsw && tse && tne && tnw && ridgeS && ridgeN) {
-      quad(g, sw, se, tse, tsw, '#b23a2c');
-      quad(g, se, ne, tne, tse, '#93301f');
-      quad(g, tsw, ridgeS, ridgeN, tnw, '#e8e2d4');
-      quad(g, ridgeS, tse, tne, ridgeN, '#cfc6b2');
-      g.fillStyle = '#5e2418';
-      const doorW = (se.x - sw.x) * .3;
-      const doorH = (sw.y - tsw.y) * .66;
-      g.fillRect(sw.x + (se.x - sw.x) * .35, sw.y - doorH, doorW, doorH);
-    }
-
-    // Silo: a pale cylinder with a domed cap beside the barn.
-    const siloFoot = lp(halfW + 8, -4);
-    const siloTop = lp(halfW + 8, -4, 15);
-    if (siloFoot && siloTop) {
-      const siloW = clamp(500 / siloFoot.d, 1.5, 10);
-      g.fillStyle = '#c8ccd2';
-      g.fillRect(siloFoot.x - siloW / 2, siloTop.y, siloW, siloFoot.y - siloTop.y);
-      g.fillStyle = '#9aa1a9';
-      g.beginPath();
-      g.arc(siloTop.x, siloTop.y, siloW / 2, Math.PI, 0);
-      g.fill();
-      g.strokeStyle = 'rgba(90,100,112,0.5)';
-      g.lineWidth = 1;
-      for (let band = 1; band < 4; band++) {
-        const bandY = lerp(siloTop.y, siloFoot.y, band / 4);
-        g.beginPath();
-        g.moveTo(siloFoot.x - siloW / 2, bandY);
-        g.lineTo(siloFoot.x + siloW / 2, bandY);
-        g.stroke();
-      }
-    }
-
-    // Hay bales: golden rounds scattered on the apron.
-    g.fillStyle = '#d9b45c';
-    for (const [bx, bz] of [[-18, 10], [-8, 16], [16, 14]]) {
-      const bp = lp(bx, bz, 1.2);
-      if (!bp) continue;
-      const baleR = clamp(260 / bp.d, .8, 4.5);
-      g.beginPath();
-      g.arc(bp.x, bp.y, baleR, 0, Math.PI * 2);
-      g.fill();
-    }
-  }
-}
-
-/** Wind turbines on the shoulders: white towers, blades turning. */
-function drawTurbines(g, cam, sim) {
-  for (const turbine of sim.turbines) {
-    const baseH = groundHeightAt(turbine.x, turbine.z);
-    const foot = project(cam, turbine.x, baseH, turbine.z);
-    const hub = project(cam, turbine.x, baseH + 46, turbine.z);
-    if (!foot || !hub || foot.d > 5200) continue;
-
-    g.strokeStyle = 'rgba(240,246,250,0.95)';
-    g.lineWidth = clamp(900 / foot.d, 1.2, 4.5);
-    g.beginPath();
-    g.moveTo(foot.x, foot.y);
-    g.lineTo(hub.x, hub.y);
-    g.stroke();
-
-    const bladeLen = clamp((21 / foot.d) * cam.focal, 4, 60);
-    const rotor = turbine.phase + sim.time * .9;
-    g.lineWidth = clamp(500 / foot.d, 1, 3);
-    for (let i = 0; i < 3; i++) {
-      const bladeAngle = rotor + i * ((Math.PI * 2) / 3);
-      g.beginPath();
-      g.moveTo(hub.x, hub.y);
-      g.lineTo(hub.x + Math.cos(bladeAngle) * bladeLen, hub.y + Math.sin(bladeAngle) * bladeLen);
-      g.stroke();
-    }
-    g.fillStyle = '#f4f8fb';
-    g.beginPath();
-    g.arc(hub.x, hub.y, Math.max(1.2, bladeLen * .07), 0, Math.PI * 2);
-    g.fill();
-  }
-}
-
-/** Cloud shadows: soft dark pools sliding over the fields. */
-function drawCloudShadows(g, cam, sim) {
-  for (const cloud of sim.clouds) {
-    const drift = (sim.time * 3.2) % 4000;
-    // Shadows fall a little east of their cloud.
-    const shadowX = cloud.x + drift * .14 + 60;
-    const groundH = groundHeightAt(shadowX, cloud.z);
-    const pt = project(cam, shadowX, groundH + .6, cloud.z);
-    if (!pt || pt.d > 4200) continue;
-    const radius = (cloud.size / pt.d) * cam.focal * .85;
-    if (radius < 4) continue;
-    const grad = g.createRadialGradient(pt.x, pt.y, 2, pt.x, pt.y, radius);
-    grad.addColorStop(0, 'rgba(30,52,34,0.20)');
-    grad.addColorStop(1, 'rgba(30,52,34,0)');
-    g.fillStyle = grad;
-    g.save();
-    g.translate(pt.x, pt.y);
-    g.scale(1, .32);
-    g.translate(-pt.x, -pt.y);
-    g.beginPath();
-    g.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
-    g.fill();
-    g.restore();
-  }
-}
-
-/**
- * The plane's own shadow racing over the fields below — the
- * pilot's altimeter of last resort.
- */
-function drawPlaneShadow(g, cam, sim) {
-  const groundBelow = groundHeightAt(sim.x, sim.z);
-  const heightAbove = sim.alt - groundBelow;
-  if (heightAbove < 2 || heightAbove > 420) return;
-  const centre = project(cam, sim.x + heightAbove * .22, groundBelow + .5, sim.z);
-  const tipA = project(cam, sim.x - 6, groundBelow + .5, sim.z);
-  const tipB = project(cam, sim.x + 6, groundBelow + .5, sim.z);
-  if (!centre || !tipA || !tipB) return;
-  const radius = Math.max(4, Math.abs(tipB.x - tipA.x) * .62);
-  const alpha = clamp(.42 - heightAbove * .0011, .07, .42);
-  const grad = g.createRadialGradient(centre.x, centre.y, 1, centre.x, centre.y, radius);
-  grad.addColorStop(0, `rgba(24,40,24,${alpha})`);
-  grad.addColorStop(1, 'rgba(24,40,24,0)');
-  g.fillStyle = grad;
-  g.save();
-  g.translate(centre.x, centre.y);
-  g.rotate(-sim.heading * .4);
-  g.scale(1, .34);
-  g.translate(-centre.x, -centre.y);
-  g.beginPath();
-  g.arc(centre.x, centre.y, radius, 0, Math.PI * 2);
-  g.fill();
-  g.restore();
-}
-
-/** Airfield dressing: a hangar with a curved roof, and a windsock. */
-function drawAirfield(g, cam, sim) {
-  const strip = WORLD.runway;
-  const hangarX = strip.x + 95;
-  const hangarZ = strip.z + 130;
-  const baseH = groundHeightAt(hangarX, hangarZ);
-  const halfW = 58 / 2;
-  const halfD = 40 / 2;
-  const hangarH = 15;
-  const c = {
-    sw: project(cam, hangarX - halfW, baseH, hangarZ - halfD),
-    se: project(cam, hangarX + halfW, baseH, hangarZ - halfD),
-    ne: project(cam, hangarX + halfW, baseH, hangarZ + halfD),
-    nw: project(cam, hangarX - halfW, baseH, hangarZ + halfD),
-    tsw: project(cam, hangarX - halfW, baseH + hangarH, hangarZ - halfD),
-    tse: project(cam, hangarX + halfW, baseH + hangarH, hangarZ - halfD),
-    tne: project(cam, hangarX + halfW, baseH + hangarH, hangarZ + halfD),
-    tnw: project(cam, hangarX - halfW, baseH + hangarH, hangarZ + halfD),
-    ridgeS: project(cam, hangarX, baseH + hangarH + 7, hangarZ - halfD),
-    ridgeN: project(cam, hangarX, baseH + hangarH + 7, hangarZ + halfD),
   };
-  if (
-    c.sw && c.se && c.ne && c.nw &&
-    c.tsw && c.tse && c.tne && c.tnw &&
-    c.ridgeS && c.ridgeN
-  ) {
-    quad(g, c.sw, c.se, c.tse, c.tsw, '#8d9aa6');
-    quad(g, c.se, c.ne, c.tne, c.tse, '#75828e');
-    quad(g, c.tsw, c.ridgeS, c.ridgeN, c.tnw, '#5f6d7a');
-    quad(g, c.ridgeS, c.tse, c.tne, c.ridgeN, '#6d7c8a');
-    // Hangar doors on the south face.
-    g.fillStyle = '#46525e';
-    const doorW = (c.se.x - c.sw.x) * .24;
-    const doorH = (c.sw.y - c.tsw.y) * .72;
-    g.fillRect(c.sw.x + (c.se.x - c.sw.x) * .14, c.sw.y - doorH, doorW, doorH);
-    g.fillRect(c.sw.x + (c.se.x - c.sw.x) * .6, c.sw.y - doorH, doorW, doorH);
-  }
-
-  // Windsock: pole plus an orange cone streaming with the wind.
-  const sockX = strip.x - 52;
-  const sockZ = strip.z + 40;
-  const sockBase = groundHeightAt(sockX, sockZ);
-  const sockFoot = project(cam, sockX, sockBase, sockZ);
-  const sockTop = project(cam, sockX, sockBase + 9, sockZ);
-  if (sockFoot && sockTop) {
-    g.strokeStyle = '#e8ecf0';
-    g.lineWidth = Math.max(1, 60 / sockFoot.d);
-    g.beginPath();
-    g.moveTo(sockFoot.x, sockFoot.y);
-    g.lineTo(sockTop.x, sockTop.y);
-    g.stroke();
-    const streamLen = 3.4 + Math.sin(sim.time * 2.6) * .5;
-    const sockTip = project(
-      cam,
-      sockX + streamLen,
-      sockBase + 8.4 + Math.sin(sim.time * 3.4) * .3,
-      sockZ,
-    );
-    if (sockTip) {
-      g.fillStyle = '#f07f2e';
-      g.beginPath();
-      g.moveTo(sockTop.x, sockTop.y - 2);
-      g.lineTo(sockTip.x, sockTip.y);
-      g.lineTo(sockTop.x, sockTop.y + 2);
-      g.closePath();
-      g.fill();
-    }
-  }
+  // Camera-space triple for clipping ground polygons at the near plane.
+  cam.space = (x, z, alt) => {
+    const dx = x - cam.x;
+    const dz = z - cam.z;
+    return {
+      r: dx * cosH - dz * sinH,
+      v: alt - cam.alt,
+      f: dx * sinH + dz * cosH,
+    };
+  };
+  return cam;
 }
 
-/** Cumulus clouds: soft overlapping puffs, farthest first. */
-function drawClouds(g, cam, sim) {
-  const sorted = [...sim.clouds].sort((a, b) => {
-    const distA = Math.hypot(a.x - cam.camX, a.z - cam.camZ);
-    const distB = Math.hypot(b.x - cam.camX, b.z - cam.camZ);
-    return distB - distA;
+function projectSpace(cam, p) {
+  return {
+    x: W / 2 + (p.r / p.f) * FOCAL,
+    y: cam.horizonY - (p.v / p.f) * FOCAL,
+    f: p.f,
+    scale: FOCAL / p.f,
+  };
+}
+
+/** Clip a camera-space polygon to f >= 3 and fill it. */
+function fillClipped(ctx, cam, pts, fill) {
+  const NEAR = 3;
+  let poly = pts;
+  const clipped = [];
+  for (let i = 0; i < poly.length; i += 1) {
+    const cur = poly[i];
+    const prev = poly[(i + poly.length - 1) % poly.length];
+    const curIn = cur.f >= NEAR;
+    const prevIn = prev.f >= NEAR;
+    if (curIn !== prevIn) {
+      const t = (NEAR - prev.f) / (cur.f - prev.f);
+      clipped.push({
+        r: lerp(prev.r, cur.r, t),
+        v: lerp(prev.v, cur.v, t),
+        f: NEAR,
+      });
+    }
+    if (curIn) clipped.push(cur);
+  }
+  poly = clipped;
+  if (poly.length < 3) return false;
+  ctx.beginPath();
+  poly.forEach((p, i) => {
+    const s = projectSpace(cam, p);
+    if (i === 0) ctx.moveTo(s.x, s.y);
+    else ctx.lineTo(s.x, s.y);
+  });
+  ctx.closePath();
+  ctx.fillStyle = fill;
+  ctx.fill();
+  return true;
+}
+
+function quadWorld(ctx, cam, corners, fill) {
+  return fillClipped(ctx, cam, corners.map(([x, z, a]) => cam.space(x, z, a)), fill);
+}
+
+// --- sky, sun, ridges -------------------------------------------------
+
+function drawSky(ctx, sim, cam) {
+  const sky = sim.mission.sky;
+  const grad = ctx.createLinearGradient(0, 0, 0, cam.horizonY + 30);
+  grad.addColorStop(0, sky.top);
+  grad.addColorStop(0.55, sky.mid);
+  grad.addColorStop(1, sky.horizon);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Sun parked east-north-east; its warmth grows on the last mission.
+  const rel = wrapAngle(0.5 - sim.heading);
+  const sunX = W / 2 + Math.tan(clamp(rel, -1.2, 1.2)) * FOCAL;
+  const sunY = cam.horizonY - 205 - sky.warm * 30;
+  if (Math.abs(rel) < 1.25) {
+    const glow = ctx.createRadialGradient(sunX, sunY, 6, sunX, sunY, 330);
+    glow.addColorStop(0, sky.sun);
+    glow.addColorStop(0.25, 'rgba(255, 240, 190, 0.35)');
+    glow.addColorStop(1, 'rgba(255, 240, 190, 0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(sunX - 330, sunY - 330, 660, 660);
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, 27, 0, Math.PI * 2);
+    ctx.fillStyle = sky.sun;
+    ctx.fill();
+    // Warm wash bleeding across the sky toward the sun.
+    const wash = ctx.createLinearGradient(sunX, sunY, W / 2, cam.horizonY);
+    wash.addColorStop(0, `rgba(255, 190, 110, ${0.22 + sky.warm * 0.25})`);
+    wash.addColorStop(1, 'rgba(255, 190, 110, 0)');
+    ctx.fillStyle = wash;
+    ctx.fillRect(0, 0, W, cam.horizonY + 10);
+    // Flare ghosts strung along the sun-to-centre line.
+    for (const [t, r, a] of [[0.32, 16, 0.1], [0.58, 26, 0.07], [0.82, 11, 0.12]]) {
+      ctx.beginPath();
+      ctx.arc(lerp(sunX, W / 2, t), lerp(sunY, H * 0.52, t), r, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(190, 230, 255, ${a})`;
+      ctx.fill();
+    }
+  }
+
+  // Cirrus streaks drifting with the heading.
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+  for (let k = 0; k < 5; k += 1) {
+    const y = 42 + k * 34 + hashCell(k, 17) * 16;
+    const x = ((hashCell(k, 23) * 1500 - sim.heading * 260) % 1500 + 1500) % 1500 - 110;
+    ctx.beginPath();
+    ctx.ellipse(x, y, 150 + hashCell(k, 29) * 120, 5 + hashCell(k, 31) * 4, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Three faceted ridge layers with snow on the high facets.
+  const layers = [
+    { amp: 120, base: '#93a9c9', snow: 0.9, seed: 300 },
+    { amp: 92, base: '#74906e', snow: 0.94, seed: 317 },
+    { amp: 64, base: '#5d7d52', snow: 1.05, seed: 331 },
+  ];
+  layers.forEach((layer, li) => {
+    const step = 26;
+    const ridge = [];
+    for (let x = -step; x <= W + step; x += step) {
+      const bearing = sim.heading + (x - W / 2) / FOCAL;
+      const hgt = noise1(bearing * 2.1 + li * 7.3, layer.seed) * layer.amp
+        + noise1(bearing * 6.3, layer.seed + 4) * layer.amp * 0.34;
+      ridge.push([x, cam.horizonY - hgt - (2 - li) * 7, hgt]);
+    }
+    for (let i = 0; i < ridge.length - 1; i += 1) {
+      const [x0, y0] = ridge[i];
+      const [x1, y1] = ridge[i + 1];
+      const tone = 0.86 + hashCell(i, layer.seed) * 0.26;
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.lineTo(x1, cam.horizonY + 6);
+      ctx.lineTo(x0, cam.horizonY + 6);
+      ctx.closePath();
+      ctx.fillStyle = shade(mix(layer.base, '#c98d5a', sky.warm * 0.4), tone);
+      ctx.fill();
+      const isPeak = i > 0 && ridge[i][2] >= ridge[i - 1][2] && ridge[i][2] >= ridge[i + 1][2];
+      if (isPeak && ridge[i][2] > layer.amp * layer.snow) {
+        ctx.beginPath();
+        ctx.moveTo(x0 - 7, y0 + 8);
+        ctx.lineTo(x0, y0);
+        ctx.lineTo(x0 + 7, y0 + 8);
+        ctx.lineTo(x0 + 2.5, y0 + 5);
+        ctx.lineTo(x0 - 2.5, y0 + 6.5);
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(250, 252, 255, 0.92)';
+        ctx.fill();
+      }
+    }
   });
 
-  for (const cloud of sorted) {
-    const drift = (sim.time * 3.2) % 4000;
-    const cloudX = cloud.x + drift * .14;
-    const centre = project(cam, cloudX, cloud.alt, cloud.z);
-    if (!centre || centre.d > 6000) continue;
-    const scale = (cloud.size / centre.d) * cam.focal * .5;
-    if (scale < 3) continue;
+  // Horizon haze softening the join.
+  const haze = ctx.createLinearGradient(0, cam.horizonY - 46, 0, cam.horizonY + 30);
+  haze.addColorStop(0, 'rgba(255, 255, 255, 0)');
+  haze.addColorStop(1, `rgba(255, 246, 225, ${0.3 + sky.warm * 0.25})`);
+  ctx.fillStyle = haze;
+  ctx.fillRect(0, cam.horizonY - 46, W, 76);
+}
 
-    // At golden hour the cumulus catch warm light on top and
-    // shade violet underneath.
-    const warmth = sim.mission.sky.warm;
-    const underside = warmth > .4 ? 'rgba(146,124,158,0.55)' : 'rgba(178,196,220,0.55)';
-    const lit = warmth > .4 ? 'rgba(255,226,188,0.88)' : 'rgba(255,255,255,0.85)';
+function wrapAngle(a) {
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
 
-    g.fillStyle = underside;
-    g.beginPath();
-    g.ellipse(centre.x, centre.y + scale * .2, scale * 1.02, scale * .3, 0, 0, Math.PI * 2);
-    g.fill();
+// --- ground patchwork ---------------------------------------------------
 
-    g.fillStyle = lit;
-    for (let i = 0; i < cloud.puffs; i++) {
-      const offX = (hashCell(Math.round(cloud.seed), i) - .5) * scale * 1.6;
-      const offY = (hashCell(i, Math.round(cloud.seed)) - .5) * scale * .34;
-      const puffR = scale * (.34 + hashCell(i * 3, Math.round(cloud.seed)) * .24);
-      g.beginPath();
-      g.ellipse(centre.x + offX, centre.y + offY, puffR * 1.45, puffR * .6, 0, 0, Math.PI * 2);
-      g.fill();
+function cellColour(ix, iz, avgH) {
+  const pick = Math.floor(hashCell(ix, iz) * FIELD_COLOURS.length);
+  let colour = FIELD_COLOURS[pick];
+  const jitter = 0.9 + hashCell(ix * 7 + 1, iz * 3 + 2) * 0.2;
+  colour = shade(colour, jitter);
+  if (avgH > 3) {
+    const t = clamp(avgH / 70, 0, 1);
+    colour = mix('#6d8f57', '#8a7a63', t);
+    colour = shade(colour, jitter);
+  }
+  return { colour, pick };
+}
+
+function drawGround(ctx, sim, cam) {
+  const cxCell = Math.floor(cam.x / CELL);
+  const czCell = Math.floor(cam.z / CELL);
+  const cells = [];
+  for (let ix = cxCell - 36; ix <= cxCell + 36; ix += 1) {
+    for (let iz = czCell - 8; iz <= czCell + 74; iz += 1) {
+      const mx = ix * CELL + CELL / 2;
+      const mz = iz * CELL + CELL / 2;
+      const mid = cam.space(mx, mz, 0);
+      if (mid.f < -160 || mid.f > WORLD.viewDistance) continue;
+      if (Math.abs(mid.r) > mid.f * 0.92 + 320) continue;
+      cells.push({ ix, iz, f: mid.f });
+    }
+  }
+  cells.sort((a, b) => b.f - a.f);
+
+  for (const cell of cells) {
+    const { ix, iz } = cell;
+    const x0 = ix * CELL;
+    const z0 = iz * CELL;
+    const corners = [
+      [x0, z0], [x0 + CELL, z0], [x0 + CELL, z0 + CELL], [x0, z0 + CELL],
+    ].map(([x, z]) => [x, z, groundHeightAt(x, z)]);
+    const avgH = corners.reduce((sum, c) => sum + c[2], 0) / 4;
+    const { colour, pick } = cellColour(ix, iz, avgH);
+    if (!quadWorld(ctx, cam, corners, colour)) continue;
+
+    // Distance fog toward the horizon colour.
+    const fog = clamp((cell.f - 2400) / 4600, 0, 1) * 0.55;
+    if (fog > 0.02) {
+      ctx.globalAlpha = fog;
+      quadWorld(ctx, cam, corners, sim.mission.sky.horizon);
+      ctx.globalAlpha = 1;
+    }
+
+    if (cell.f > 1500 || avgH > 6) continue;
+    const midP = cam.project(x0 + CELL / 2, z0 + CELL / 2, avgH);
+    if (!midP) continue;
+
+    // A pond glinting in some fields.
+    if (hashCell(ix * 3 + 1, iz * 5 + 2) < 0.07) {
+      const px = x0 + 26 + hashCell(ix, iz * 9) * 48;
+      const pz = z0 + 26 + hashCell(ix * 9, iz) * 48;
+      const pp = cam.project(px, pz, avgH);
+      if (pp) {
+        ctx.beginPath();
+        ctx.ellipse(pp.x, pp.y, 17 * pp.scale, 7 * pp.scale, 0, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(126, 200, 232, 0.88)';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.ellipse(pp.x - 5 * pp.scale, pp.y - 1.5 * pp.scale, 5 * pp.scale, 1.8 * pp.scale, 0, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+        ctx.fill();
+      }
+    }
+
+    // Crop rows across the ploughed browns.
+    if (pick === 7 || pick === 11) {
+      ctx.strokeStyle = 'rgba(70, 48, 26, 0.35)';
+      ctx.lineWidth = Math.max(1, midP.scale * 0.7);
+      for (let row = 1; row <= 4; row += 1) {
+        const rz = z0 + row * 20;
+        const a = cam.project(x0 + 4, rz, avgH);
+        const b = cam.project(x0 + CELL - 4, rz, avgH);
+        if (a && b) {
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+        }
+      }
+    }
+
+    // A broken hedgerow along the south edge of some fields.
+    if (hashCell(ix * 5 + 3, iz * 7 + 4) < 0.42) {
+      ctx.strokeStyle = 'rgba(46, 84, 38, 0.8)';
+      ctx.lineWidth = Math.max(1.2, midP.scale * 1.1);
+      ctx.setLineDash([Math.max(3, midP.scale * 5), Math.max(2, midP.scale * 3)]);
+      const a = cam.project(x0 + 2, z0 + 2, avgH);
+      const b = cam.project(x0 + CELL - 2, z0 + 2, avgH);
+      if (a && b) {
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+    }
+
+    // Grass speckle when skimming low, denser in the near field.
+    if (cell.f < 750) {
+      const tufts = cell.f < 320 ? 12 : 5;
+      for (let k = 0; k < tufts; k += 1) {
+        const sx = x0 + hashCell(ix * 31 + k, iz * 17) * CELL;
+        const sz = z0 + hashCell(ix * 13, iz * 29 + k) * CELL;
+        const sp = cam.project(sx, sz, avgH);
+        if (!sp) continue;
+        ctx.fillStyle = k % 2 ? 'rgba(255, 255, 230, 0.4)' : 'rgba(30, 70, 26, 0.4)';
+        const tw = Math.max(1.4, sp.scale * 0.9);
+        ctx.fillRect(sp.x, sp.y, tw, tw * 1.7);
+      }
     }
   }
 }
 
-/**
- * The ring course: the next ring glows gold with a light pillar;
- * later rings wait their turn in teal.
- */
-function drawRings(g, cam, sim) {
-  const drawOrder = sim.rings
-    .map((gate, index) => ({ gate, index }))
-    .filter(({ gate }) => !gate.passed && !gate.missed)
-    .sort(
-      (a, b) =>
-        Math.hypot(b.gate.x - cam.camX, b.gate.z - cam.camZ) -
-        Math.hypot(a.gate.x - cam.camX, a.gate.z - cam.camZ),
+// --- ribbons: river, road, runway --------------------------------------
+
+function drawRibbon(ctx, cam, centreAt, width, zFrom, zTo, step, fill) {
+  const samples = [];
+  for (let z = zFrom; z <= zTo; z += step) samples.push(z);
+  for (let i = samples.length - 2; i >= 0; i -= 1) {
+    const zA = samples[i];
+    const zB = samples[i + 1];
+    const a = centreAt(zA);
+    const b = centreAt(zB);
+    const mid = cam.space((a + b) / 2, (zA + zB) / 2, 0);
+    if (mid.f < -80 || mid.f > WORLD.viewDistance) continue;
+    quadWorld(ctx, cam, [
+      [a - width / 2, zA, 0.15], [a + width / 2, zA, 0.15],
+      [b + width / 2, zB, 0.15], [b - width / 2, zB, 0.15],
+    ], fill);
+  }
+}
+
+function drawRiver(ctx, sim, cam) {
+  const zFrom = Math.floor((cam.z - 300) / 60) * 60;
+  const zTo = cam.z + 7200;
+  drawRibbon(ctx, cam, riverXAt, RIVER_WIDTH, zFrom, zTo, 60, '#4aa3d8');
+  drawRibbon(ctx, cam, riverXAt, RIVER_WIDTH * 0.55, zFrom, zTo, 60, '#63b6e4');
+  // Sun sparkle dancing on the surface.
+  for (let z = zFrom; z <= zTo; z += 60) {
+    const idx = Math.round(z / 60);
+    if (hashCell(idx, 991) > 0.55) continue;
+    const x = riverXAt(z) + (hashCell(idx, 997) - 0.5) * RIVER_WIDTH * 0.6;
+    const p = cam.project(x, z, 0.3);
+    if (!p || p.f > 3200) continue;
+    const twinkle = 0.3 + 0.3 * Math.sin(sim.time * 2.7 + idx * 1.3);
+    ctx.fillStyle = `rgba(255, 255, 255, ${twinkle})`;
+    ctx.fillRect(p.x - 3 * p.scale, p.y, 6 * p.scale, Math.max(1, p.scale * 0.5));
+  }
+}
+
+const CARS = [
+  { lane: 6, speed: 17, off: 900, colour: '#d84f35' },
+  { lane: -6, speed: -14, off: 2700, colour: '#e8e4da' },
+  { lane: 6, speed: 20, off: 4500, colour: '#2f6fd0' },
+];
+
+function drawRoad(ctx, sim, cam) {
+  const zFrom = Math.floor((cam.z - 300) / 80) * 80;
+  const zTo = cam.z + 7200;
+  drawRibbon(ctx, cam, roadXAt, ROAD_WIDTH, zFrom, zTo, 80, '#4b4f55');
+  // Centre dashes.
+  for (let z = zFrom; z <= zTo; z += 80) {
+    if (Math.round(z / 80) % 2) continue;
+    const a = roadXAt(z);
+    const b = roadXAt(z + 34);
+    quadWorld(ctx, cam, [
+      [a - 0.5, z, 0.25], [a + 0.5, z, 0.25], [b + 0.5, z + 34, 0.25], [b - 0.5, z + 34, 0.25],
+    ], 'rgba(240, 240, 220, 0.75)');
+  }
+  // Three cars with their headlights on.
+  for (const car of CARS) {
+    const span = 7600;
+    const z = (((car.off + sim.time * car.speed) % span) + span) % span - 200;
+    const x = roadXAt(z) + car.lane;
+    const p = cam.project(x, z, 0.6);
+    if (!p || p.f > 3400) continue;
+    const wpx = 4.6 * p.scale;
+    const hpx = 2.1 * p.scale;
+    const dir = car.speed > 0 ? 1 : -1;
+    ctx.fillStyle = 'rgba(255, 244, 190, 0.2)';
+    ctx.beginPath();
+    ctx.ellipse(p.x, p.y + dir * hpx * 1.6, wpx * 0.8, hpx * 1.7, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = car.colour;
+    ctx.fillRect(p.x - wpx / 2, p.y - hpx / 2, wpx, hpx);
+    ctx.fillStyle = 'rgba(20, 30, 40, 0.75)';
+    ctx.fillRect(p.x - wpx * 0.3, p.y - hpx * 0.3, wpx * 0.6, hpx * 0.45);
+    ctx.fillStyle = '#fff6c8';
+    ctx.fillRect(p.x - wpx * 0.42, p.y + dir * hpx * 0.42, wpx * 0.16, Math.max(1, hpx * 0.14));
+    ctx.fillRect(p.x + wpx * 0.26, p.y + dir * hpx * 0.42, wpx * 0.16, Math.max(1, hpx * 0.14));
+  }
+}
+
+function drawRunway(ctx, sim, cam) {
+  const r = WORLD.runway;
+  const x0 = r.x - r.width / 2;
+  const x1 = r.x + r.width / 2;
+  const z0 = r.z;
+  const z1 = r.z + r.length;
+  quadWorld(ctx, cam, [[x0, z0, 0.2], [x1, z0, 0.2], [x1, z1, 0.2], [x0, z1, 0.2]], '#3d4148');
+
+  const stripe = (xa, za, xb, zb, fill) => quadWorld(ctx, cam, [
+    [xa, za, 0.3], [xb, za, 0.3], [xb, zb, 0.3], [xa, zb, 0.3],
+  ], fill);
+
+  // Edge lines and threshold piano keys.
+  stripe(x0 + 0.6, z0, x0 + 1.6, z1, 'rgba(245, 245, 240, 0.85)');
+  stripe(x1 - 1.6, z0, x1 - 0.6, z1, 'rgba(245, 245, 240, 0.85)');
+  for (let k = 0; k < 6; k += 1) {
+    const bx = x0 + 3 + k * ((r.width - 6) / 6);
+    stripe(bx, z0 + 4, bx + 3.4, z0 + 26, 'rgba(245, 245, 240, 0.92)');
+  }
+  // Touchdown bars either side of the aiming point.
+  stripe(r.x - 13, TOUCHDOWN_Z - 16, r.x - 5, TOUCHDOWN_Z + 16, 'rgba(245, 245, 240, 0.92)');
+  stripe(r.x + 5, TOUCHDOWN_Z - 16, r.x + 13, TOUCHDOWN_Z + 16, 'rgba(245, 245, 240, 0.92)');
+  // Centreline dashes.
+  for (let z = z0 + 52; z < z1 - 20; z += 62) {
+    stripe(r.x - 0.55, z, r.x + 0.55, z + 30, 'rgba(245, 245, 240, 0.8)');
+  }
+
+  // The big 36, readable on approach.
+  const numP = cam.project(r.x, z0 + 36, 0.3);
+  const numQ = cam.project(r.x, z0 + 70, 0.3);
+  if (numP && numQ && numP.f < 2600) {
+    const angle = Math.atan2(numQ.y - numP.y, numQ.x - numP.x);
+    ctx.save();
+    ctx.translate(numP.x, numP.y);
+    ctx.rotate(angle + Math.PI / 2);
+    ctx.scale(1, 0.5);
+    ctx.font = `bold ${clamp(13.5 * numP.scale, 5, 110)}px "Trebuchet MS", sans-serif`;
+    ctx.fillStyle = 'rgba(245, 245, 240, 0.95)';
+    ctx.textAlign = 'center';
+    ctx.fillText('36', 0, 0);
+    ctx.restore();
+  }
+
+  // PAPI: four boxes beside the touchdown point, glidepath-true.
+  const dist = TOUCHDOWN_Z - sim.z;
+  const ideal = Math.max(0, dist) * 0.0524;
+  const diff = sim.alt - ideal;
+  const whites = dist < -40 ? 2 : diff > 7 ? 4 : diff > 2.2 ? 3 : diff > -2.2 ? 2 : diff > -7 ? 1 : 0;
+  for (let k = 0; k < 4; k += 1) {
+    const px = x0 - 5 - k * 3.4;
+    const p = cam.project(px, TOUCHDOWN_Z, 1.1);
+    if (!p) continue;
+    const s = clamp(2.2 * p.scale, 2, 30);
+    const lit = k < whites ? '#ffffff' : '#ff3b30';
+    ctx.fillStyle = lit === '#ffffff' ? 'rgba(255, 255, 255, 0.3)' : 'rgba(255, 59, 48, 0.3)';
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, s * 1.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#20262c';
+    ctx.fillRect(p.x - s / 2, p.y - s / 2, s, s);
+    ctx.fillStyle = lit;
+    ctx.fillRect(p.x - s * 0.32, p.y - s * 0.32, s * 0.64, s * 0.64);
+  }
+}
+
+// --- airfield furniture -------------------------------------------------
+
+function drawHangar(ctx, cam) {
+  const r = WORLD.runway;
+  const hx = r.x - 96;
+  const hz = r.z + 190;
+  const w = 42;
+  const d = 30;
+  const h = 13;
+  const c = [
+    cam.project(hx - w / 2, hz - d / 2, 0), cam.project(hx + w / 2, hz - d / 2, 0),
+    cam.project(hx + w / 2, hz + d / 2, 0), cam.project(hx - w / 2, hz + d / 2, 0),
+    cam.project(hx - w / 2, hz - d / 2, h), cam.project(hx + w / 2, hz - d / 2, h),
+    cam.project(hx + w / 2, hz + d / 2, h), cam.project(hx - w / 2, hz + d / 2, h),
+  ];
+  if (c.some((p) => !p)) return;
+  const face = (pts, fill) => {
+    ctx.beginPath();
+    pts.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+  };
+  face([c[0], c[1], c[5], c[4]], '#7d8a93'); // south wall
+  face([c[1], c[2], c[6], c[5]], '#67737c'); // east wall
+  // Quonset roof: an arc of facets from eave to eave.
+  const roofPts = [];
+  for (let k = 0; k <= 6; k += 1) {
+    const t = k / 6;
+    const p = cam.project(hx - w / 2 + w * t, hz - d / 2, h + Math.sin(t * Math.PI) * 6);
+    const q = cam.project(hx - w / 2 + w * t, hz + d / 2, h + Math.sin(t * Math.PI) * 6);
+    if (p && q) roofPts.push([p, q]);
+  }
+  for (let k = 0; k < roofPts.length - 1; k += 1) {
+    face([roofPts[k][0], roofPts[k + 1][0], roofPts[k + 1][1], roofPts[k][1]], k % 2 ? '#98a4ac' : '#8b979f');
+  }
+  // Door shadow on the south face.
+  const doorA = cam.project(hx - 13, hz - d / 2 - 0.2, 0);
+  const doorB = cam.project(hx + 13, hz - d / 2 - 0.2, 9);
+  if (doorA && doorB) {
+    ctx.fillStyle = 'rgba(24, 32, 38, 0.8)';
+    ctx.fillRect(doorA.x, doorB.y, doorB.x - doorA.x, doorA.y - doorB.y);
+  }
+}
+
+function drawWindsock(ctx, sim, cam) {
+  const r = WORLD.runway;
+  const px = r.x + 58;
+  const pz = r.z + 128;
+  const base = cam.project(px, pz, 0);
+  const top = cam.project(px, pz, 9);
+  if (!base || !top) return;
+  ctx.strokeStyle = '#e8eef2';
+  ctx.lineWidth = Math.max(1.4, top.scale * 0.35);
+  ctx.beginPath();
+  ctx.moveTo(base.x, base.y);
+  ctx.lineTo(top.x, top.y);
+  ctx.stroke();
+  // The sock streams downwind (eastward), fluttering on the gust.
+  const flutter = Math.sin(sim.time * 3.1) * 0.12 + Math.sin(sim.time * 7.7) * 0.05;
+  const len = 6.5 * top.scale;
+  const ang = flutter - 0.06;
+  const stripes = ['#ff7a2f', '#f5f2ea', '#ff7a2f', '#f5f2ea'];
+  let sx = top.x;
+  let sy = top.y;
+  stripes.forEach((colour, k) => {
+    const segLen = len * (0.3 - k * 0.045);
+    const ex = sx + Math.cos(ang) * segLen;
+    const ey = sy + Math.sin(ang) * segLen + k * 0.7 * top.scale;
+    ctx.strokeStyle = colour;
+    ctx.lineWidth = Math.max(1.4, top.scale * (1.5 - k * 0.28));
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(ex, ey);
+    ctx.stroke();
+    sx = ex;
+    sy = ey;
+  });
+}
+
+// --- prop painters (depth-sorted pass) -----------------------------------
+
+function groundShadow(ctx, cam, x, z, radiusM, alpha) {
+  const p = cam.project(x, z, groundHeightAt(x, z) + 0.2);
+  if (!p) return;
+  ctx.beginPath();
+  ctx.ellipse(p.x, p.y, radiusM * p.scale, radiusM * p.scale * 0.36, 0, 0, Math.PI * 2);
+  ctx.fillStyle = `rgba(18, 34, 20, ${alpha})`;
+  ctx.fill();
+}
+
+function paintTree(ctx, cam, tree) {
+  const gh = groundHeightAt(tree.x, tree.z);
+  const base = cam.project(tree.x, tree.z, gh);
+  if (!base) return;
+  groundShadow(ctx, cam, tree.x + 3.5, tree.z - 2, 4.6 * tree.s, 0.2);
+  const hPx = 9.5 * tree.s * base.scale;
+  const wPx = 6.4 * tree.s * base.scale;
+  ctx.fillStyle = '#5d4630';
+  ctx.fillRect(base.x - wPx * 0.07, base.y - hPx * 0.3, wPx * 0.14, hPx * 0.3);
+  if (tree.kind === 'pine') {
+    const greens = ['#2e6b3c', '#35804a', '#3f9155'];
+    for (let tier = 0; tier < 3; tier += 1) {
+      const ty = base.y - hPx * (0.24 + tier * 0.26);
+      const tw = wPx * (1 - tier * 0.24);
+      ctx.beginPath();
+      ctx.moveTo(base.x - tw / 2, ty);
+      ctx.lineTo(base.x + tw / 2, ty);
+      ctx.lineTo(base.x, ty - hPx * 0.34);
+      ctx.closePath();
+      ctx.fillStyle = greens[tier];
+      ctx.fill();
+    }
+  } else {
+    const tone = 0.85 + tree.tone * 0.3;
+    const blobs = [[0, -0.62, 0.5], [-0.3, -0.48, 0.36], [0.3, -0.5, 0.38]];
+    for (const [ox, oy, rr] of blobs) {
+      ctx.beginPath();
+      ctx.arc(base.x + ox * wPx, base.y + oy * hPx, rr * wPx, 0, Math.PI * 2);
+      ctx.fillStyle = shade('#4c8a3f', tone);
+      ctx.fill();
+    }
+    ctx.beginPath();
+    ctx.arc(base.x - wPx * 0.16, base.y - hPx * 0.7, wPx * 0.2, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255, 255, 220, 0.18)';
+    ctx.fill();
+  }
+}
+
+function paintBuilding(ctx, cam, b) {
+  const x0 = b.x - b.w / 2;
+  const x1 = b.x + b.w / 2;
+  const z0 = b.z - b.d / 2;
+  const z1 = b.z + b.d / 2;
+  const p = {
+    sw: cam.project(x0, z0, 0), se: cam.project(x1, z0, 0),
+    ne: cam.project(x1, z1, 0), nw: cam.project(x0, z1, 0),
+    swT: cam.project(x0, z0, b.h), seT: cam.project(x1, z0, b.h),
+    neT: cam.project(x1, z1, b.h), nwT: cam.project(x0, z1, b.h),
+  };
+  if (Object.values(p).some((v) => !v)) return;
+  const face = (pts, fill) => {
+    ctx.beginPath();
+    pts.forEach((pt, i) => (i === 0 ? ctx.moveTo(pt.x, pt.y) : ctx.lineTo(pt.x, pt.y)));
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+  };
+  groundShadow(ctx, cam, b.x + 4, b.z - 3, Math.max(b.w, b.d) * 0.62, 0.16);
+  if (cam.z < b.z) face([p.sw, p.se, p.seT, p.swT], shade(b.wall, 1.02));
+  else face([p.ne, p.nw, p.nwT, p.neT], shade(b.wall, 0.88));
+  if (cam.x < b.x) face([p.sw, p.nw, p.nwT, p.swT], shade(b.wall, 0.8));
+  else face([p.se, p.ne, p.neT, p.seT], shade(b.wall, 0.94));
+  face([p.swT, p.seT, p.neT, p.nwT], b.roof);
+  // Lit windows on the south face when close.
+  if (cam.z < b.z && p.sw.f < 950) {
+    ctx.fillStyle = 'rgba(255, 230, 160, 0.75)';
+    const cols = 3;
+    const rows = Math.max(1, Math.floor(b.h / 7));
+    for (let cxI = 0; cxI < cols; cxI += 1) {
+      for (let ry = 0; ry < rows; ry += 1) {
+        if (hashCell(Math.round(b.x) + cxI * 7, Math.round(b.z) + ry * 13) < 0.45) continue;
+        const wx = lerp(p.sw.x, p.se.x, (cxI + 0.5) / cols);
+        const wy = lerp(p.swT.y, p.sw.y, (ry + 0.5) / rows);
+        const ws = Math.max(1.6, p.sw.scale * 1.6);
+        ctx.fillRect(wx - ws / 2, wy - ws / 2, ws, ws * 1.2);
+      }
+    }
+  }
+}
+
+function paintFarm(ctx, cam, farm) {
+  const gh = groundHeightAt(farm.x, farm.z);
+  const base = cam.project(farm.x, farm.z, gh);
+  if (!base) return;
+  const s = farm.scale * base.scale;
+  groundShadow(ctx, cam, farm.x + 5, farm.z - 3, 15 * farm.scale, 0.15);
+  // Barn: walls plus a gambrel-ish roof line.
+  const bw = 17 * s;
+  const bh = 8.5 * s;
+  ctx.fillStyle = farm.barn;
+  ctx.fillRect(base.x - bw / 2, base.y - bh, bw, bh);
+  ctx.beginPath();
+  ctx.moveTo(base.x - bw * 0.58, base.y - bh);
+  ctx.lineTo(base.x - bw * 0.2, base.y - bh - 4.6 * s);
+  ctx.lineTo(base.x + bw * 0.2, base.y - bh - 4.6 * s);
+  ctx.lineTo(base.x + bw * 0.58, base.y - bh);
+  ctx.closePath();
+  ctx.fillStyle = '#6e5548';
+  ctx.fill();
+  ctx.fillStyle = 'rgba(240, 235, 220, 0.9)';
+  ctx.fillRect(base.x - bw * 0.12, base.y - bh * 0.72, bw * 0.24, bh * 0.72);
+  // Silo beside the barn.
+  if (farm.silo) {
+    const sx = base.x + bw * 0.72;
+    ctx.fillStyle = '#c7ced4';
+    ctx.fillRect(sx - 2.6 * s, base.y - 13 * s, 5.2 * s, 13 * s);
+    ctx.beginPath();
+    ctx.ellipse(sx, base.y - 13 * s, 2.6 * s, 1.6 * s, 0, Math.PI, 0);
+    ctx.fillStyle = '#9aa4ac';
+    ctx.fill();
+  }
+  // Hay bales scattered by the farm's own seed.
+  for (let k = 0; k < farm.bales; k += 1) {
+    const bx = farm.x + (hashCell(farm.baleSeed, k * 3 + 1) - 0.5) * 90;
+    const bz = farm.z + (hashCell(farm.baleSeed, k * 5 + 2) - 0.5) * 70;
+    const bp = cam.project(bx, bz, gh);
+    if (!bp) continue;
+    ctx.beginPath();
+    ctx.ellipse(bp.x, bp.y - 1.1 * bp.scale, 1.7 * bp.scale, 1.15 * bp.scale, 0, 0, Math.PI * 2);
+    ctx.fillStyle = '#dcb45e';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(150, 110, 40, 0.6)';
+    ctx.lineWidth = Math.max(1, bp.scale * 0.3);
+    ctx.stroke();
+  }
+}
+
+function paintTurbine(ctx, sim, cam, t) {
+  const gh = groundHeightAt(t.x, t.z);
+  const base = cam.project(t.x, t.z, gh);
+  const hub = cam.project(t.x, t.z, gh + t.h);
+  if (!base || !hub) return;
+  ctx.strokeStyle = '#eef2f4';
+  ctx.lineWidth = Math.max(1.4, hub.scale * 0.8);
+  ctx.beginPath();
+  ctx.moveTo(base.x, base.y);
+  ctx.lineTo(hub.x, hub.y);
+  ctx.stroke();
+  const blade = t.h * 0.42 * hub.scale;
+  ctx.lineWidth = Math.max(1.2, hub.scale * 0.5);
+  for (let k = 0; k < 3; k += 1) {
+    const a = t.phase + sim.time * t.spin + (k * Math.PI * 2) / 3;
+    ctx.beginPath();
+    ctx.moveTo(hub.x, hub.y);
+    ctx.lineTo(hub.x + Math.cos(a) * blade, hub.y + Math.sin(a) * blade);
+    ctx.stroke();
+  }
+  ctx.beginPath();
+  ctx.arc(hub.x, hub.y, Math.max(1.6, hub.scale * 0.7), 0, Math.PI * 2);
+  ctx.fillStyle = '#dfe6ea';
+  ctx.fill();
+}
+
+function paintCloud(ctx, sim, cam, cloud) {
+  const driftX = Math.sin(sim.time * 0.02 + cloud.drift) * 9;
+  const p = cam.project(cloud.x + driftX, cloud.z, cloud.alt);
+  if (!p) return;
+  const warm = sim.mission.sky.warm;
+  const body = mix('#ffffff', '#f2b98a', warm * 0.55);
+  const s = cloud.s * p.scale;
+  ctx.globalAlpha = 0.88 * clamp(1.18 - p.f / 5200, 0.38, 1);
+  for (let k = 0; k < cloud.puffs; k += 1) {
+    const ox = (k - (cloud.puffs - 1) / 2) * s * 0.52;
+    const oy = Math.sin(k * 2.3 + cloud.drift) * s * 0.08;
+    ctx.beginPath();
+    ctx.ellipse(p.x + ox, p.y + oy, s * 0.42, s * 0.2, 0, 0, Math.PI * 2);
+    ctx.fillStyle = body;
+    ctx.fill();
+  }
+  ctx.beginPath();
+  ctx.ellipse(p.x, p.y + s * 0.14, s * 0.62, s * 0.13, 0, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(120, 140, 160, 0.35)';
+  ctx.fill();
+  ctx.globalAlpha = 1;
+}
+
+function ringPoints(cam, ring, radiusScale = 1) {
+  const pts = [];
+  for (let k = 0; k < 28; k += 1) {
+    const a = (k / 28) * Math.PI * 2;
+    const p = cam.project(
+      ring.x + Math.cos(a) * ring.radius * radiusScale,
+      ring.z,
+      ring.alt + Math.sin(a) * ring.radius * radiusScale,
     );
+    if (!p) return null;
+    pts.push(p);
+  }
+  return pts;
+}
 
-  for (const { gate, index } of drawOrder) {
-    const centre = project(cam, gate.x, gate.alt, gate.z);
-    if (!centre) continue;
-    const isNext = index === sim.ringIndex;
-    const radiusPx = (gate.radius / centre.d) * cam.focal;
-    if (radiusPx < 2) continue;
-
-    if (isNext) {
-      // A light pillar from the fields up to the ring, findable from afar.
-      const foot = project(cam, gate.x, groundHeightAt(gate.x, gate.z), gate.z);
-      if (foot) {
-        const pillarGrad = g.createLinearGradient(0, centre.y, 0, foot.y);
-        pillarGrad.addColorStop(0, 'rgba(255,210,90,0.30)');
-        pillarGrad.addColorStop(1, 'rgba(255,210,90,0.02)');
-        g.fillStyle = pillarGrad;
-        const pillarHalf = Math.max(2, radiusPx * .16);
-        g.fillRect(centre.x - pillarHalf, centre.y, pillarHalf * 2, foot.y - centre.y);
-      }
+function paintRing(ctx, sim, cam, ring, isNext) {
+  const centre = cam.project(ring.x, ring.z, ring.alt);
+  if (!centre) return;
+  const pts = ringPoints(cam, ring);
+  if (!pts) return;
+  const trace = () => {
+    ctx.beginPath();
+    pts.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.closePath();
+  };
+  if (isNext) {
+    trace();
+    ctx.fillStyle = 'rgba(255, 210, 77, 0.09)';
+    ctx.fill();
+    // A pulsing halo breathing around the gate.
+    const halo = ringPoints(cam, ring, 1.07 + Math.sin(sim.time * 3) * 0.03);
+    if (halo) {
+      ctx.beginPath();
+      halo.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+      ctx.closePath();
+      ctx.strokeStyle = 'rgba(255, 210, 77, 0.4)';
+      ctx.lineWidth = clamp(centre.scale * 1.1, 1.5, 10);
+      ctx.stroke();
     }
-
-    const pulse = isNext ? 1 + Math.sin(sim.time * 4) * .045 : 1;
-
-    // A soft inner glow so the gate reads as a doorway of light.
-    if (isNext) {
-      const glow = g.createRadialGradient(
-        centre.x, centre.y, radiusPx * .1,
-        centre.x, centre.y, radiusPx,
-      );
-      glow.addColorStop(0, 'rgba(255,220,120,0.05)');
-      glow.addColorStop(.8, 'rgba(255,210,90,0.13)');
-      glow.addColorStop(1, 'rgba(255,210,90,0)');
-      g.fillStyle = glow;
-      g.beginPath();
-      g.arc(centre.x, centre.y, radiusPx * pulse, 0, Math.PI * 2);
-      g.fill();
-    }
-
-    g.save();
-    g.shadowBlur = isNext ? 26 : 8;
-    g.shadowColor = isNext ? '#ffcf5e' : '#3fd8c8';
-    g.strokeStyle = isNext ? '#ffd35e' : 'rgba(63,216,200,0.75)';
-    g.lineWidth = clamp(radiusPx * .14, 2, 16);
-    g.beginPath();
-    g.arc(centre.x, centre.y, radiusPx * pulse, 0, Math.PI * 2);
-    g.stroke();
-    g.restore();
-
-    g.strokeStyle = isNext ? 'rgba(255,255,255,0.9)' : 'rgba(255,255,255,0.35)';
-    g.lineWidth = clamp(radiusPx * .05, 1, 5);
-    g.beginPath();
-    g.arc(centre.x, centre.y, radiusPx * pulse * .86, 0, Math.PI * 2);
-    g.stroke();
-
-    if (isNext && radiusPx > 12) {
-      // Marching dashes just outside the rim, turning slowly.
-      g.save();
-      g.strokeStyle = 'rgba(255,233,168,0.85)';
-      g.lineWidth = clamp(radiusPx * .045, 1.2, 4);
-      g.setLineDash([radiusPx * .34, radiusPx * .22]);
-      g.lineDashOffset = -sim.time * radiusPx * .55;
-      g.beginPath();
-      g.arc(centre.x, centre.y, radiusPx * pulse * 1.09, 0, Math.PI * 2);
-      g.stroke();
-      g.restore();
-
-      // Sparkles orbiting the gate like fireflies in the slipstream.
-      g.fillStyle = 'rgba(255,240,190,0.9)';
-      for (let i = 0; i < 5; i++) {
-        const orbit = sim.time * 1.7 + i * ((Math.PI * 2) / 5);
-        const sx = centre.x + Math.cos(orbit) * radiusPx * 1.02;
-        const sy = centre.y + Math.sin(orbit) * radiusPx * 1.02;
-        const sparkR = clamp(radiusPx * .05, 1, 3.4);
-        g.beginPath();
-        g.arc(sx, sy, sparkR, 0, Math.PI * 2);
-        g.fill();
-      }
-    }
-
-    // Ring number tag above the rim.
-    if (radiusPx > 16) {
-      g.fillStyle = isNext ? '#ffe9a8' : 'rgba(220,255,250,0.8)';
-      g.font = `700 ${clamp(radiusPx * .42, 10, 30)}px system-ui, sans-serif`;
-      g.textAlign = 'center';
-      g.fillText(String(index + 1), centre.x, centre.y - radiusPx * pulse - 8);
+  }
+  trace();
+  ctx.strokeStyle = isNext
+    ? '#ffd24d'
+    : ring.passed
+      ? 'rgba(55, 224, 176, 0.6)'
+      : ring.missed
+        ? 'rgba(255, 107, 107, 0.55)'
+        : 'rgba(207, 232, 242, 0.28)';
+  ctx.lineWidth = clamp(centre.scale * (isNext ? 1.9 : 1.3), 2, 30);
+  ctx.stroke();
+  if (isNext || ring.passed) {
+    trace();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
+    ctx.lineWidth = clamp(centre.scale * 0.5, 1, 7);
+    ctx.stroke();
+  }
+  if (isNext) {
+    // A bobbing chevron above the gate.
+    const bob = Math.sin(sim.time * 2.6) * 4;
+    const top = cam.project(ring.x, ring.z, ring.alt + ring.radius + 7);
+    if (top) {
+      const cs = clamp(top.scale * 3.4, 5, 34);
+      ctx.beginPath();
+      ctx.moveTo(top.x - cs, top.y - cs * 0.7 + bob);
+      ctx.lineTo(top.x + cs, top.y - cs * 0.7 + bob);
+      ctx.lineTo(top.x, top.y + bob);
+      ctx.closePath();
+      ctx.fillStyle = '#ffd24d';
+      ctx.fill();
     }
   }
 }
 
-/** Friendly traffic and the bird flock: small life in the valley sky. */
-function drawTraffic(g, cam, sim) {
-  for (const tp of sim.traffic.planes) {
-    const orbit = tp.phase + sim.time * tp.speed;
-    const px = tp.cx + Math.cos(orbit) * tp.radius;
-    const pz = tp.cz + Math.sin(orbit) * tp.radius;
-    const pt = project(cam, px, tp.alt, pz);
-    if (!pt || pt.d > 4200) continue;
-    const size = clamp((16 / pt.d) * cam.focal, 3, 46);
-    drawTrafficPlane(g, pt.x, pt.y, size, Math.sign(tp.speed) * .5, tp.colour);
+const PARTICLE_COLOURS = {
+  spark: '#ffd24d',
+  ember: '#ff8c42',
+  puff: 'rgba(190, 196, 200, 0.55)',
+  smoke: 'rgba(70, 74, 78, 0.5)',
+  debris: '#8a5a34',
+};
+
+function paintParticles(ctx, sim, cam) {
+  for (const w of sim.fx.waves) {
+    const t = w.age / w.life;
+    const eased = 1 - (1 - t) * (1 - t);
+    const pts = ringPoints(cam, { x: w.x, z: w.z, alt: w.alt, radius: w.maxRadius * eased });
+    if (!pts) continue;
+    ctx.beginPath();
+    pts.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.closePath();
+    ctx.strokeStyle = w.tone === 'gold'
+      ? `rgba(255, 210, 77, ${(1 - t) * 0.85})`
+      : `rgba(55, 224, 176, ${(1 - t) * 0.85})`;
+    ctx.lineWidth = clamp(2.4 * (1 - t) + 0.6, 0.6, 3);
+    ctx.stroke();
   }
-
-  // Birds circle the river bend south of town.
-  const flockX = riverCenterAt(900) + Math.cos(sim.time * .11) * 130;
-  const flockZ = 900 + Math.sin(sim.time * .11) * 130;
-  g.strokeStyle = 'rgba(30,40,55,0.85)';
-  g.lineWidth = 1.6;
-  for (const bird of sim.traffic.birds) {
-    const pt = project(
-      cam,
-      flockX + bird.offset,
-      bird.alt + Math.sin(sim.time * .9 + bird.phase) * 3,
-      flockZ + bird.offset * .6,
-    );
-    if (!pt || pt.d > 1600) continue;
-    const flap = Math.sin(sim.time * 9 + bird.phase) * 3.2;
-    const scale = clamp(260 / pt.d, 1.4, 6);
-    g.beginPath();
-    g.moveTo(pt.x - scale, pt.y + flap * .4);
-    g.quadraticCurveTo(pt.x - scale * .4, pt.y - flap, pt.x, pt.y);
-    g.quadraticCurveTo(pt.x + scale * .4, pt.y - flap, pt.x + scale, pt.y + flap * .4);
-    g.stroke();
-  }
-}
-
-/** Wingtip contrails traced from the recorded flight path. */
-function drawContrails(g, cam, sim) {
-  if (sim.trail.length < 4) return;
-  g.strokeStyle = 'rgba(255,255,255,0.34)';
-  g.lineCap = 'round';
-  for (const s of [-1, 1]) {
-    g.beginPath();
-    let started = false;
-    for (const tp of sim.trail) {
-      const age = sim.time - tp.t;
-      if (age > 1.7) continue;
-      const pt = project(cam, tp.x, tp.alt, tp.z);
-      if (!pt) continue;
-      const lateral = s * clamp(900 / pt.d, 2, 26);
-      if (!started) {
-        g.moveTo(pt.x + lateral, pt.y);
-        started = true;
-      } else {
-        g.lineTo(pt.x + lateral, pt.y);
-      }
-    }
-    g.lineWidth = 1.6;
-    g.stroke();
-  }
-}
-
-/** The effects layer: sparks, smoke and shockwaves. */
-function drawParticles(g, cam, sim) {
-  const fx = sim.fx;
-  if (!fx) return;
-  for (const p of fx.particles) {
-    const frac = p.life / p.ttl;
-    const pt = project(cam, p.x, p.y, p.z);
-    if (!pt) continue;
-
-    if (p.kind === 'wave') {
-      const waveR = ((p.size * (1 + frac * .9)) / pt.d) * cam.focal;
-      g.strokeStyle = `rgba(${p.colour},${(1 - frac) * .8})`;
-      g.lineWidth = clamp(waveR * .06, 1, 5);
-      g.beginPath();
-      g.arc(pt.x, pt.y, waveR, 0, Math.PI * 2);
-      g.stroke();
-      continue;
-    }
-
-    const sizePx = clamp((p.size / pt.d) * cam.focal, .8, 26);
-    if (p.kind === 'spark') {
-      g.save();
-      g.shadowBlur = sizePx * 2.2;
-      g.shadowColor = `rgba(${p.colour},0.9)`;
-      g.fillStyle = `rgba(${p.colour},${1 - frac * frac})`;
-      g.beginPath();
-      g.arc(pt.x, pt.y, sizePx, 0, Math.PI * 2);
-      g.fill();
-      g.restore();
+  for (const p of sim.fx.particles) {
+    const s = cam.project(p.x, p.z, p.alt);
+    if (!s) continue;
+    const fade = 1 - p.age / p.life;
+    const size = clamp(p.size * s.scale, 1, 42);
+    ctx.globalAlpha = clamp(fade * 1.15, 0, 1);
+    ctx.fillStyle = PARTICLE_COLOURS[p.kind] || '#ffffff';
+    if (p.kind === 'debris') {
+      ctx.save();
+      ctx.translate(s.x, s.y);
+      ctx.rotate(p.spin + p.age * 3);
+      ctx.fillRect(-size / 2, -size / 4, size, size / 2);
+      ctx.restore();
     } else {
-      const grownR = sizePx * (1 + frac * 2.6);
-      const grad = g.createRadialGradient(pt.x, pt.y, 1, pt.x, pt.y, grownR);
-      grad.addColorStop(0, `rgba(${p.colour},${.34 * (1 - frac)})`);
-      grad.addColorStop(1, `rgba(${p.colour},0)`);
-      g.fillStyle = grad;
-      g.beginPath();
-      g.arc(pt.x, pt.y, grownR, 0, Math.PI * 2);
-      g.fill();
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, size * 0.5, 0, Math.PI * 2);
+      ctx.fill();
     }
   }
+  ctx.globalAlpha = 1;
 }
 
-/** Speed streaks at the frame edges when the plane is really moving. */
-function drawSpeedStreaks(g, cam, sim) {
-  if (sim.speed < 122) return;
-  const strength = clamp((sim.speed - 122) / 55, 0, 1);
-  const W = cam.width;
-  const H = cam.height;
-  const tick = Math.floor(sim.time * 24);
-  g.strokeStyle = `rgba(255,255,255,${.05 + strength * .09})`;
-  g.lineCap = 'round';
-  const count = Math.round(6 + strength * 12);
-  for (let i = 0; i < count; i++) {
-    const angle = hashCell(i, tick) * Math.PI * 2;
-    const radius = Math.min(W, H) * (.34 + hashCell(tick, i) * .22);
-    const sx = cam.cx + Math.cos(angle) * radius * 1.35;
-    const sy = cam.cy + Math.sin(angle) * radius;
-    const len = 14 + strength * 30 * hashCell(i * 3, tick);
-    g.lineWidth = 1.4;
-    g.beginPath();
-    g.moveTo(sx, sy);
-    g.lineTo(sx + Math.cos(angle) * len, sy + Math.sin(angle) * len * .7);
-    g.stroke();
+function paintBirds(ctx, sim, cam) {
+  ctx.strokeStyle = 'rgba(30, 42, 52, 0.8)';
+  ctx.lineWidth = 2;
+  for (let k = 0; k < 6; k += 1) {
+    const bx = sim.x + Math.sin(sim.time * 0.21 + k * 2.1) * 170 + (k - 2.5) * 34;
+    const bz = sim.z + 270 + k * 41 + Math.sin(sim.time * 0.17 + k) * 26;
+    const balt = sim.alt + 20 + Math.sin(sim.time * 0.9 + k * 1.4) * 4;
+    const p = cam.project(bx, bz, balt);
+    if (!p || p.f > 900) continue;
+    const flap = Math.sin(sim.time * 10 + k * 1.7) * 5;
+    const wpx = clamp(2.6 * p.scale, 3, 22);
+    ctx.beginPath();
+    ctx.moveTo(p.x - wpx, p.y + flap);
+    ctx.quadraticCurveTo(p.x - wpx * 0.4, p.y - 3, p.x, p.y);
+    ctx.quadraticCurveTo(p.x + wpx * 0.4, p.y - 3, p.x + wpx, p.y + flap);
+    ctx.stroke();
   }
 }
 
-/** A whisper of vignette, so the frame feels photographed. */
-function drawVignette(g, cam) {
-  const W = cam.width;
-  const H = cam.height;
-  const grad = g.createRadialGradient(
-    cam.cx, cam.cy, Math.min(W, H) * .42,
-    cam.cx, cam.cy, Math.max(W, H) * .72,
-  );
-  grad.addColorStop(0, 'rgba(4,10,20,0)');
-  grad.addColorStop(1, 'rgba(4,10,20,0.17)');
-  g.fillStyle = grad;
-  g.fillRect(0, 0, W, H);
+function paintTrail(ctx, sim, cam) {
+  if (sim.trail.length < 3) return;
+  ctx.lineCap = 'round';
+  for (let i = 1; i < sim.trail.length; i += 1) {
+    const a = sim.trail[i - 1];
+    const b = sim.trail[i];
+    const pa = cam.project(a.x, a.z, a.alt);
+    const pb = cam.project(b.x, b.z, b.alt);
+    if (!pa || !pb) continue;
+    const fade = i / sim.trail.length;
+    ctx.strokeStyle = `rgba(248, 252, 255, ${fade * 0.4})`;
+    ctx.lineWidth = clamp(pb.scale * (0.4 + fade * 0.7), 1, 9);
+    ctx.beginPath();
+    ctx.moveTo(pa.x, pa.y);
+    ctx.lineTo(pb.x, pb.y);
+    ctx.stroke();
+  }
 }
 
-/**
- * Paint the whole scene for one frame: sky, ground, river and
- * road, runway, town, clouds, rings, traffic, contrails, then the
- * player's own aircraft (or cockpit frame) in front.
- */
-export function drawScene(g, sim, viewName) {
-  const cam = makeCamera(sim, g.canvas.width, g.canvas.height, viewName);
-  drawSky(g, cam, sim);
-  drawGround(g, cam, sim);
-  drawRibbon(g, cam, sim, riverCenterAt, RIVER_HALF_WIDTH + 7, '#2f6d9e', null);
-  drawRibbon(g, cam, sim, riverCenterAt, RIVER_HALF_WIDTH, '#3f8fd2', null);
-  drawRiverSparkle(g, cam, sim);
-  drawRibbon(g, cam, sim, roadCenterAt, ROAD_HALF_WIDTH, '#565d66', '#e8e4d2');
-  drawRoadCars(g, cam, sim);
-  drawCloudShadows(g, cam, sim);
-  drawRunway(g, cam, sim);
-  drawAirfield(g, cam, sim);
-  drawFarms(g, cam, sim);
-  drawTrees(g, cam, sim);
-  drawTown(g, cam, sim);
-  drawTurbines(g, cam, sim);
-  if (viewName !== 'cockpit') drawPlaneShadow(g, cam, sim);
-  drawClouds(g, cam, sim);
-  drawRings(g, cam, sim);
-  drawTraffic(g, cam, sim);
-  drawContrails(g, cam, sim);
-  drawParticles(g, cam, sim);
-  drawSpeedStreaks(g, cam, sim);
-  drawPlayerPlane(g, cam, sim, viewName);
-  drawVignette(g, cam);
-  return cam;
+// --- the scene ------------------------------------------------------------
+
+export function drawScene(ctx, sim, view) {
+  const cam = makeCamera(sim, view);
+
+  // Deterministic screen shake from the fx state.
+  const bucket = Math.floor(sim.time * 28);
+  const shakeX = (hashCell(bucket, 7) - 0.5) * sim.fx.shake * 24;
+  const shakeY = (hashCell(bucket, 13) - 0.5) * sim.fx.shake * 17;
+
+  ctx.save();
+  ctx.translate(W / 2 + shakeX, H / 2 + shakeY);
+  ctx.rotate(-cam.roll);
+  ctx.translate(-W / 2, -H / 2);
+
+  drawSky(ctx, sim, cam);
+  drawGround(ctx, sim, cam);
+  drawRiver(ctx, sim, cam);
+  drawRoad(ctx, sim, cam);
+  drawRunway(ctx, sim, cam);
+  drawHangar(ctx, cam);
+  drawWindsock(ctx, sim, cam);
+
+  // Cloud shadows pooled on the fields.
+  for (const cloud of sim.clouds) {
+    const driftX = Math.sin(sim.time * 0.02 + cloud.drift) * 9;
+    const p = cam.project(cloud.x + driftX, cloud.z, 0.4);
+    if (!p || p.f > 5200) continue;
+    ctx.beginPath();
+    ctx.ellipse(p.x, p.y, cloud.s * 0.75 * p.scale, cloud.s * 0.3 * p.scale, 0, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(20, 40, 30, 0.15)';
+    ctx.fill();
+  }
+
+  // One depth-sorted pass over everything standing in the world.
+  const props = [];
+  const addProp = (x, z, alt, draw) => {
+    const s = cam.space(x, z, alt);
+    if (s.f < 4 || s.f > WORLD.viewDistance) return;
+    if (Math.abs(s.r) > s.f * 0.95 + 260) return;
+    props.push({ f: s.f, draw });
+  };
+  for (const tree of sim.trees) addProp(tree.x, tree.z, 0, () => paintTree(ctx, cam, tree));
+  for (const b of sim.town) addProp(b.x, b.z, 0, () => paintBuilding(ctx, cam, b));
+  for (const farm of sim.farms) addProp(farm.x, farm.z, 0, () => paintFarm(ctx, cam, farm));
+  for (const t of sim.turbines) addProp(t.x, t.z, 0, () => paintTurbine(ctx, sim, cam, t));
+  for (const cloud of sim.clouds) addProp(cloud.x, cloud.z, cloud.alt, () => paintCloud(ctx, sim, cam, cloud));
+  sim.rings.forEach((ring, i) => {
+    addProp(ring.x, ring.z, ring.alt, () => paintRing(ctx, sim, cam, ring, i === sim.ringIndex));
+  });
+  for (const plane of sim.traffic) {
+    const pos = trafficPosition(plane, sim.time);
+    addProp(pos.x, pos.z, pos.alt, () => {
+      const p = cam.project(pos.x, pos.z, pos.alt);
+      if (!p) return;
+      drawTrafficPlane(ctx, p.x, p.y, clamp(p.scale * 0.34, 0.05, 3.2), wrapAngle(plane.heading - sim.heading), plane.colour);
+    });
+  }
+  props.sort((a, b) => b.f - a.f);
+  for (const prop of props) prop.draw();
+
+  paintBirds(ctx, sim, cam);
+  if (cam.chase) paintTrail(ctx, sim, cam);
+  paintParticles(ctx, sim, cam);
+
+  // The player's ground shadow, tightening as the plane descends.
+  if (cam.chase) {
+    const gh = groundHeightAt(sim.x, sim.z);
+    const sp = cam.project(sim.x, sim.z, gh + 0.2);
+    if (sp) {
+      const alpha = clamp(0.34 - (sim.alt - gh) * 0.0012, 0.05, 0.34);
+      ctx.beginPath();
+      ctx.ellipse(sp.x, sp.y, 8.5 * sp.scale, 3 * sp.scale, 0, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(15, 28, 18, ${alpha})`;
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+
+  // The aircraft itself rides above the shaken world.
+  if (cam.chase) {
+    const p = cam.project(sim.x, sim.z, sim.alt);
+    if (p) drawChasePlane(ctx, sim, p.x + shakeX, p.y + shakeY, clamp(p.scale * 0.031, 0.4, 2.4));
+  } else {
+    drawCockpit(ctx, sim, W, H);
+  }
+
+  // Score flash: a breath of gold after a good ring.
+  if (sim.fx.flash > 0.01) {
+    ctx.fillStyle = `rgba(255, 214, 110, ${sim.fx.flash * 0.13})`;
+    ctx.fillRect(0, 0, W, H);
+  }
 }

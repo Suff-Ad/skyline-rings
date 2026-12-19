@@ -1,102 +1,96 @@
-// Pilot input, collected in a single module.
+// Hands on the controls: keyboard, mouse and wheel folded into
+// the one control object the flight model understands.
 //
-// Keyboard and mouse both drive the four channels the flight model
-// consumes: roll, pitch, throttle change and boost. Pointer
-// steering engages only while the mouse is actually moving and no
-// steering key is down, so the two schemes never fight. One-shot
-// actions (pause, view switches, mission picks) queue up as events
-// for the main loop to drain.
+// Held keys and mouse position produce the continuous axes
+// (roll, pitch, throttle rate, boost); discrete presses — Enter,
+// pause, cockpit, mute, help, mission picks — queue up as named
+// actions for the main loop to consume once each.
 
 import { clamp } from './random.js';
 
-/**
- * Attach the input tracker to the game canvas.
- * Resolves to { controls, takeEvents }.
- */
-export function createInput(canvasEl) {
-  const heldKeys = new Set();
-  const pending = [];
-  let ptrX = .5;
-  let ptrY = .5;
-  let ptrSeenAt = -10;
-  let wheelPool = 0;
+const KEY_ACTIONS = {
+  Enter: 'enter',
+  NumpadEnter: 'enter',
+  Escape: 'escape',
+  KeyP: 'pause',
+  KeyC: 'cockpit',
+  KeyM: 'mute',
+  KeyH: 'help',
+  Digit1: 'mission1',
+  Digit2: 'mission2',
+  Digit3: 'mission3',
+};
 
-  const blockedKeys = ['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '];
+export function createInput(canvas) {
+  const held = new Set();
+  const pressedQueue = [];
+  let mouseX = 0.5;
+  let mouseY = 0.5;
+  let mouseActive = false;
+  let wheelAccum = 0;
 
-  window.addEventListener('keydown', (ev) => {
-    const keyName = ev.key.toLowerCase();
-    if (blockedKeys.includes(keyName)) ev.preventDefault();
-    if (!ev.repeat) pending.push({ type: 'key', key: keyName });
-    heldKeys.add(keyName);
-  });
-  window.addEventListener('keyup', (ev) => {
-    heldKeys.delete(ev.key.toLowerCase());
-  });
-  window.addEventListener('blur', () => heldKeys.clear());
-
-  canvasEl.addEventListener('pointermove', (ev) => {
-    ptrX = ev.clientX / window.innerWidth;
-    ptrY = ev.clientY / window.innerHeight;
-    ptrSeenAt = performance.now() / 1e3;
-  });
-  canvasEl.addEventListener('pointerdown', (ev) => {
-    pending.push({
-      type: 'click',
-      x: ev.clientX / window.innerWidth,
-      y: ev.clientY / window.innerHeight,
-    });
-  });
-  canvasEl.addEventListener(
-    'wheel',
-    (ev) => {
-      ev.preventDefault();
-      wheelPool += -Math.sign(ev.deltaY) * 9e-2;
-    },
-    { passive: false },
-  );
-
-  const isHeld = (...keyNames) => keyNames.some((k) => heldKeys.has(k));
-
-  /** Control channel snapshot for one simulation step. */
-  function controls() {
-    let rollCmd = 0;
-    let pitchCmd = 0;
-    if (isHeld('arrowleft', 'a')) rollCmd -= 1;
-    if (isHeld('arrowright', 'd')) rollCmd += 1;
-    if (isHeld('arrowup', 'w')) pitchCmd += 1;
-    if (isHeld('arrowdown', 's')) pitchCmd -= 1;
-
-    // Mouse steering: offset from screen centre maps to bank and
-    // climb, with a small dead zone in the middle. Active only
-    // while the pointer moved recently and keys are not steering.
-    const ptrRecent = performance.now() / 1e3 - ptrSeenAt < 2.5;
-    if (ptrRecent && rollCmd === 0 && pitchCmd === 0) {
-      const dx = (ptrX - .5) * 2;
-      const dy = (.5 - ptrY) * 2;
-      rollCmd = Math.abs(dx) > .12 ? clamp(dx * 1.6, -1, 1) : 0;
-      pitchCmd = Math.abs(dy) > .12 ? clamp(dy * 1.4, -1, 1) : 0;
+  window.addEventListener('keydown', (event) => {
+    if (event.repeat) {
+      if (KEY_ACTIONS[event.code] || event.code.startsWith('Arrow')) event.preventDefault();
+      return;
     }
+    held.add(event.code);
+    const action = KEY_ACTIONS[event.code];
+    if (action) pressedQueue.push(action);
+    if (event.code.startsWith('Arrow') || event.code === 'Space') event.preventDefault();
+  });
+  window.addEventListener('keyup', (event) => held.delete(event.code));
+  window.addEventListener('blur', () => held.clear());
 
-    let throttleDelta = 0;
-    if (isHeld('r')) throttleDelta += .55;
-    if (isHeld('f')) throttleDelta -= .55;
-    throttleDelta += wheelPool * 8;
-    wheelPool = 0;
+  canvas.addEventListener('mousemove', (event) => {
+    const rect = canvas.getBoundingClientRect();
+    mouseX = clamp((event.clientX - rect.left) / rect.width, 0, 1);
+    mouseY = clamp((event.clientY - rect.top) / rect.height, 0, 1);
+    mouseActive = true;
+  });
+  canvas.addEventListener('mouseleave', () => {
+    mouseActive = false;
+  });
+  canvas.addEventListener('wheel', (event) => {
+    wheelAccum += event.deltaY < 0 ? 0.55 : -0.55;
+    event.preventDefault();
+  }, { passive: false });
+  canvas.addEventListener('mousedown', () => pressedQueue.push('enter'));
 
-    return {
-      roll: rollCmd,
-      pitch: pitchCmd,
-      throttleDelta,
-      boost: isHeld('shift'),
-    };
-  }
+  const down = (...codes) => codes.some((c) => held.has(c));
 
-  /** Drain the one-shot event queue. */
-  function takeEvents() {
-    const out = pending.slice();
-    pending.length = 0;
-    return out;
-  }
+  return {
+    /** Continuous flight controls for this tick. */
+    poll() {
+      let roll = 0;
+      let pitch = 0;
+      if (down('ArrowLeft', 'KeyA')) roll -= 1;
+      if (down('ArrowRight', 'KeyD')) roll += 1;
+      if (down('ArrowUp', 'KeyW')) pitch += 1;
+      if (down('ArrowDown', 'KeyS')) pitch -= 1;
+      if (roll === 0 && pitch === 0 && mouseActive) {
+        // Mouse steer: offset from the glass centre, with a dead zone.
+        const dx = (mouseX - 0.5) * 2;
+        const dy = (0.5 - mouseY) * 2;
+        roll = Math.abs(dx) > 0.12 ? clamp(dx * 1.25, -1, 1) : 0;
+        pitch = Math.abs(dy) > 0.12 ? clamp(dy * 1.25, -1, 1) : 0;
+      }
+      let throttleDelta = 0;
+      if (down('KeyR')) throttleDelta += 0.6;
+      if (down('KeyF')) throttleDelta -= 0.6;
+      throttleDelta += wheelAccum;
+      wheelAccum = 0;
+      return {
+        roll,
+        pitch,
+        throttleDelta: clamp(throttleDelta, -1.2, 1.2),
+        boost: down('ShiftLeft', 'ShiftRight'),
+      };
+    },
 
-  return { controls, takeEvents };
+    /** Drain the discrete actions pressed since the last call. */
+    consumePressed() {
+      return pressedQueue.splice(0, pressedQueue.length);
+    },
+  };
 }
